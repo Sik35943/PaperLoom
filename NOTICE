@@ -1,0 +1,28 @@
+PaperLoom
+Copyright (C) 2026 PaperLoom Contributors
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published
+by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+Third-Party Open-Source Components & Attributions:
+- Tauri v2 (Apache-2.0 / MIT): https://tauri.app
+- React & TypeScript (MIT / Apache-2.0)
+- PDF.js (Apache-2.0): https://mozilla.github.io/pdf.js
+- TipTap (MIT): https://tiptap.dev
+- KaTeX (MIT): https://katex.org
+- BabelDOC (AGPL-3.0): https://github.com/funstory-ai/BabelDOC
+- PyMuPDF (AGPL-3.0): https://github.com/pymupdf/PyMuPDF
+- RapidOCR ONNX Runtime (Apache-2.0): https://github.com/RapidAI/RapidOCR
+- DocLayout-YOLO (AGPL-3.0): https://github.com/opendatalab/DocLayout-YOLO
+- Source Han Serif / Source Han Sans (SIL OFL-1.1): Adobe / Google
+
+Documentation Screenshot Attribution:
+The academic paper shown in docs/screenshots/ is an Open Access article
+distributed under the Creative Commons Attribution 4.0 International License
+(CC BY 4.0): Li, X., Liu, S., Ruan, B., Liu, W., Zhou, Z., Cai, H., & Hu, X.
+(2026). Magnetization vector inversion using Gaussian radial basis functions
+for equivalent grid optimization: imaging the magma conduit system of the
+Xiangshan area (NW China). Geophysical Journal International, 246, 1-24.
+https://doi.org/10.1093/gji/ggag186

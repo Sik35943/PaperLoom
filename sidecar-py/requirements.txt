@@ -1,0 +1,8 @@
+babeldoc>=0.8.1
+pymupdf>=1.26.7,<2
+rapidocr-onnxruntime>=1.4.4
+httpx[socks]>=0.27.0
+pillow>=10.0.0
+numpy>=1.26.0
+pyinstaller>=6.11.0
+pytest>=8.3.0

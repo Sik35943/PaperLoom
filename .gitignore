@@ -1,0 +1,19 @@
+# Toolchains & caches (project-local)
+.toolchain/
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/resources/sidecar/
+src-tauri/resources/offline_assets/
+sidecar-py/.venv/
+sidecar-py/build/
+sidecar-py/dist/
+sidecar-py/offline_assets/
+sidecar-py/*.egg-info/
+sidecar-py/__pycache__/
+sidecar-py/.pytest_cache/
+*.pyc
+*.log
+PaperLoomData/
+LocalWhaleData/

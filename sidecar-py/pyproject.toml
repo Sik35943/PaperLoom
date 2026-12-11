@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paperloom-sidecar"
+version = "1.0.0"
+description = "PaperLoom offline PDF ingestion, layout analysis, OCR, and layout-preserving translation sidecar"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "babeldoc>=0.8.1",
+    "pymupdf>=1.26.7,<2",
+    "rapidocr-onnxruntime>=1.4.4",
+    "httpx[socks]>=0.27.0",
+    "pillow>=10.0.0",
+    "numpy>=1.26.0",
+    "pyinstaller>=6.11.0",
+    "pytest>=8.3.0",
+]
+
+[tool.setuptools]
+py-modules = ["assets_helper", "fast_inplace", "ingest", "main", "translator"]
