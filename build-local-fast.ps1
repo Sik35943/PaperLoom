@@ -1,16 +1,11 @@
-$ErrorActionPreference = "Stop"
-$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-
-$env:RUSTUP_HOME = Join-Path $Root ".toolchain\rustup"
-$env:CARGO_HOME = Join-Path $Root ".toolchain\cargo"
-$env:PATH = "$env:CARGO_HOME\bin;$env:PATH"
-
-Write-Host "[1/2] Running frontend unit tests..." -ForegroundColor Cyan
-Push-Location $Root
-npm test
-
-Write-Host "[2/2] Fast-compiling standalone paperloom.exe (embedded assets, skipping NSIS installer)..." -ForegroundColor Cyan
-npx tauri build --no-bundle
-Pop-Location
-
-Write-Host "Done! Double-click run-local.bat to launch." -ForegroundColor Green
+$ErrorActionPreference = 'Stop'
+Push-Location $PSScriptRoot
+try {
+    & ./tools/cargo.ps1 test --locked --workspace
+    if ($LASTEXITCODE) { throw 'Rust tests failed' }
+    & ./tools/cargo.ps1 build --locked --release --bin paperloom
+    if ($LASTEXITCODE) { throw 'Native build failed' }
+    Get-Item -LiteralPath 'target/release/paperloom.exe' | Select-Object FullName,Length
+} finally {
+    Pop-Location
+}

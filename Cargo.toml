@@ -1,0 +1,39 @@
+[package]
+name = "paperloom-native"
+version = "1.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+default-run = "paperloom"
+
+[[bin]]
+name = "paperloom"
+path = "ui/main.rs"
+
+[dependencies]
+paperloom-core = { path = "core" }
+gpui = { version = "0.3.0", default-features = false, features = ["windows-manifest"] }
+gpui_platform = { version = "0.3.0", default-features = false }
+rfd = { version = "0.15", default-features = false }
+image = { version = "0.25", default-features = false }
+serde_json = "1"
+async-channel = "2"
+unicode-segmentation = "1"
+
+[dev-dependencies]
+gpui_platform = { version = "0.3.0", default-features = false, features = ["test-support"] }
+lopdf = { version = "0.48", default-features = false }
+tempfile = "3"
+
+[workspace]
+members = ["core"]
+resolver = "3"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

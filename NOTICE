@@ -7,16 +7,11 @@ by the Free Software Foundation, either version 3 of the License, or
 (at your option) any later version.
 
 Third-Party Open-Source Components & Attributions:
-- Tauri v2 (Apache-2.0 / MIT): https://tauri.app
-- React & TypeScript (MIT / Apache-2.0)
-- PDF.js (Apache-2.0): https://mozilla.github.io/pdf.js
-- TipTap (MIT): https://tiptap.dev
-- KaTeX (MIT): https://katex.org
-- BabelDOC (AGPL-3.0): https://github.com/funstory-ai/BabelDOC
-- PyMuPDF (AGPL-3.0): https://github.com/pymupdf/PyMuPDF
-- RapidOCR ONNX Runtime (Apache-2.0): https://github.com/RapidAI/RapidOCR
-- DocLayout-YOLO (AGPL-3.0): https://github.com/opendatalab/DocLayout-YOLO
-- Source Han Serif / Source Han Sans (SIL OFL-1.1): Adobe / Google
+- GPUI 0.3 (Apache-2.0), Zed Industries. See ui/LICENSE-GPUI.
+  ui/input.rs adapts the GPUI input example for PaperLoom keyboard shortcuts,
+  Chinese input, field state, password masking and horizontal scrolling.
+- lopdf (MIT), ttf-parser (MIT / Apache-2.0) and subsetter (MIT / Apache-2.0).
+- rusqlite (MIT), SQLite, Zstandard, Rayon, reqwest, Tokio and image.
 
 Documentation Screenshot Attribution:
 The academic paper shown in docs/screenshots/ is an Open Access article
