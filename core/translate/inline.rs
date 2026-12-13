@@ -18,6 +18,7 @@ fn text_span(page: &Page, i: usize) -> Delta {
         zh: String::new(),
         size: b.size,
         bg: b.bg,
+        flow: None,
     }
 }
 

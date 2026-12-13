@@ -124,9 +124,9 @@ impl FontEncoding {
             }
             return out;
         }
-        if self.two_byte && bytes.len() % 2 == 0 {
+        if self.two_byte && bytes.len().is_multiple_of(2) {
             let mut out = String::with_capacity(bytes.len() / 2);
-            for pair in bytes.chunks_exact(2) {
+            for pair in bytes.as_chunks::<2>().0 {
                 let code = u16::from_be_bytes([pair[0], pair[1]]);
                 if let Some(ch) = char::from_u32(code as u32).filter(|c| !c.is_control()) {
                     out.push(ch);
@@ -187,8 +187,10 @@ fn decode_utf16be_hex(s: &[u8]) -> Option<String> {
         return char::from_u32(bytes[0] as u32).map(|c| c.to_string());
     }
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_be_bytes(*c))
         .collect();
     Some(String::from_utf16_lossy(&units))
 }
@@ -316,8 +318,10 @@ pub(super) fn decode_text_string(obj: &Object) -> Option<String> {
     let bytes = obj.as_str().ok()?;
     if bytes.starts_with(&[0xFE, 0xFF]) {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         return Some(String::from_utf16_lossy(&units));
     }
@@ -465,7 +469,7 @@ fn lookup_name_tree<'a>(
         return None;
     }
     if let Ok(arr) = node.get_deref(b"Names", doc).and_then(Object::as_array) {
-        for pair in arr.chunks_exact(2) {
+        for pair in arr.as_chunks::<2>().0 {
             if pair[0].as_str().ok() == Some(key) {
                 return doc.dereference(&pair[1]).ok().map(|(_, o)| o);
             }

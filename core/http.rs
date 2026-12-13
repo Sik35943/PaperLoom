@@ -92,13 +92,7 @@ mod imp {
             return Err(format!("不支持的协议地址: {url}"));
         };
         let (authority, path_and_query) = match rest.find(['/', '?']) {
-            Some(i) => {
-                if rest.as_bytes()[i] == b'?' {
-                    (&rest[..i], &rest[i..])
-                } else {
-                    (&rest[..i], &rest[i..])
-                }
-            }
+            Some(i) => (&rest[..i], &rest[i..]),
             None => (rest, "/"),
         };
         let default_port = if https { 443 } else { 80 };

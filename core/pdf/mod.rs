@@ -6,6 +6,7 @@ pub mod parser;
 pub mod renderer;
 mod selection;
 use crate::db::{Database, IngestPaperDbInput, PaperPageInput};
+pub(crate) use selection::order_columns;
 pub use selection::Selection;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -118,6 +119,10 @@ pub struct Word {
 #[derive(Default, Debug, Clone)]
 pub struct Page {
     pub(crate) index: selection::TextIndex,
+    // Keep baseline geometry for translation. Merged text alone loses both
+    // the first-line indent and the positions of scripts around inline math.
+    pub(crate) runs: Vec<Block>,
+    pub(crate) obstacles: Vec<Rect>,
     pub words: Vec<Word>,
     pub no: u32,
     pub width: f32,
@@ -126,6 +131,13 @@ pub struct Page {
     pub figures: Vec<Figure>,
 }
 impl Page {
+    pub fn text_runs(&self) -> &[Block] {
+        if self.runs.is_empty() {
+            &self.blocks
+        } else {
+            &self.runs
+        }
+    }
     // The run advances already account for kerning inside TJ arrays. When a
     // ligature expands to multiple Unicode scalars, fall back to proportional
     // positions only for that one run.

@@ -3905,7 +3905,7 @@ dependencies = [
 
 [[package]]
 name = "paperloom-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "async-channel",
  "flate2",
@@ -3939,7 +3939,7 @@ dependencies = [
 
 [[package]]
 name = "paperloom-native"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "async-channel",
  "gpui",

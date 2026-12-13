@@ -110,10 +110,8 @@ impl Desktop {
             })
             .or_else(|| translate::client::cached_align_hint(&self.db, &sel_text, sel_translated));
         let glossary = self.db.glossary().ok();
-        let block_refs: Vec<(&Delta, f32, &str)> = placed
-            .iter()
-            .map(|b| (&b.source, b.size, b.lines.as_ref()))
-            .collect();
+        let block_refs: Vec<(&Delta, &paperloom_core::translate::layout::Layout)> =
+            placed.iter().map(|b| (&b.source, &b.layout)).collect();
         let res = translate::align::linked_selection_rects(
             page,
             &block_refs,

@@ -65,6 +65,56 @@ struct Font {
     math: bool,
     italic: bool,
     wide: bool,
+    cid_widths: HashMap<u16, f32>,
+    default_width: f32,
+}
+
+// Descendant CID fonts store advances as either [first [w...]] or
+// [first last w]. The number of Unicode scalars is not the number of CIDs.
+fn cid_metrics(doc: &Document, d: &Dictionary) -> (HashMap<u16, f32>, f32) {
+    let mut widths = HashMap::new();
+    let Some(desc) = d
+        .get_deref(b"DescendantFonts", doc)
+        .ok()
+        .and_then(|a| a.as_array().ok())
+        .and_then(|a| a.first())
+        .and_then(|o| doc.dereference(o).ok())
+        .and_then(|(_, o)| o.as_dict().ok())
+    else {
+        return (widths, 1.);
+    };
+    let default = desc.get(b"DW").and_then(Object::as_float).unwrap_or(1000.) / 1000.;
+    if let Ok(ws) = desc.get_deref(b"W", doc).and_then(Object::as_array) {
+        let mut it = ws.iter();
+        let mut budget = 65536usize;
+        while let (Some(start), Some(next)) = (it.next(), it.next()) {
+            let Some(first) = start.as_i64().ok().and_then(|n| u16::try_from(n).ok()) else {
+                break;
+            };
+            if budget == 0 {
+                break;
+            }
+            if let Ok(array) = next.as_array() {
+                for (cid, val) in (first..=u16::MAX).zip(array).take(budget) {
+                    if let Ok(w) = val.as_float() {
+                        widths.insert(cid, w / 1000.);
+                    }
+                    budget -= 1;
+                }
+            } else if let (Some(last), Some(w)) = (
+                next.as_i64().ok().and_then(|n| u16::try_from(n).ok()),
+                it.next().and_then(|n| n.as_float().ok()),
+            ) {
+                for cid in (first..=last).take(budget) {
+                    widths.insert(cid, w / 1000.);
+                    budget -= 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    (widths, default)
 }
 
 #[inline]
@@ -92,6 +142,11 @@ fn font(doc: &Document, d: &Dictionary) -> Font {
         b"MTEX",
         b"MSAM",
         b"MSBM",
+        b"LMRomanMath",
+        b"LMMath",
+        b"NewTXMI",
+        b"NewTXSY",
+        b"MTExtra",
     ]
     .iter()
     .any(|v| bytes_contains(name, v));
@@ -106,33 +161,48 @@ fn font(doc: &Document, d: &Dictionary) -> Font {
         .unwrap_or_default();
     let first = d.get(b"FirstChar").and_then(Object::as_i64).unwrap_or(0) as usize;
     let wide = d.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Type0");
+    let (cid_widths, default_width) = cid_metrics(doc, d);
     Font {
         encoding: super::codec::FontEncoding::parse(doc, d),
         widths,
         first,
         math,
-        italic: bytes_contains(name, b"Italic"),
+        italic: bytes_contains(name, b"Italic") || bytes_contains(name, b"Oblique"),
         wide,
+        cid_widths,
+        default_width,
     }
 }
 
-fn show(items: &[Object], s: &mut State, font: Option<&Font>, page: &mut Page) {
+fn show(items: &[Object], s: &mut State, font: Option<&Font>, page: &mut Page, tagged_math: bool) {
     let (width, height) = (page.width, page.height);
     let m = s.ctm.mul(s.tm);
     let mut text = String::new();
     let mut dx = 0.;
+    let mut origin = 0.;
+    let mut ink_end = 0.;
     let mut advances = vec![0.];
     for obj in items {
         if let Ok(bytes) = obj.as_str() {
+            if bytes.is_empty() {
+                continue;
+            }
+            if text.is_empty() {
+                // A leading TJ adjustment moves the pen *before* the glyph.
+                // It can even be negative when drawing an accent over a base.
+                origin = dx;
+            }
             let value = match font {
                 Some(f) => f.encoding.decode(bytes),
                 None => String::from_utf8_lossy(bytes).into_owned(),
             };
             text.push_str(&value);
-            if font.is_some_and(|f| f.wide) {
-                for ch in value.chars() {
-                    dx += if ch.is_ascii() { 0.51 * s.size } else { s.size };
-                    advances.push(dx);
+            if let Some(f) = font.filter(|f| f.wide) {
+                for pair in bytes.as_chunks::<2>().0 {
+                    let cid = u16::from_be_bytes([pair[0], pair[1]]);
+                    dx += f.cid_widths.get(&cid).copied().unwrap_or(f.default_width) * s.size
+                        + s.spacing;
+                    advances.push(dx - origin);
                 }
             } else {
                 for &code in bytes {
@@ -141,16 +211,20 @@ fn show(items: &[Object], s: &mut State, font: Option<&Font>, page: &mut Page) {
                         .copied()
                         .unwrap_or(if code == 32 { 0.27 } else { 0.5 });
                     dx += advance * s.size + s.spacing + if code == 32 { s.word } else { 0. };
-                    advances.push(dx);
+                    advances.push(dx - origin);
                 }
             }
+            ink_end = dx;
         } else if let Ok(k) = obj.as_float() {
             dx -= k * s.size / 1000.;
+            if text.is_empty() {
+                continue;
+            }
             if k < -130. && !text.ends_with(' ') {
                 text.push(' ');
-                advances.push(dx);
+                advances.push(dx - origin);
             } else if let Some(last) = advances.last_mut() {
-                *last = dx;
+                *last = dx - origin;
             }
         }
     }
@@ -162,32 +236,63 @@ fn show(items: &[Object], s: &mut State, font: Option<&Font>, page: &mut Page) {
         return;
     }
     let size = (m.2 * width).hypot(m.3 * height) * s.size.abs();
-    let bbox = m.rect(0., s.rise - 0.23 * s.size, dx, s.size * 1.08).clip();
+    let trimmed = raw.trim_end();
+    if advances.len() == raw.chars().count() + 1 {
+        advances.truncate(trimmed.chars().count() + 1);
+        if trimmed.len() == raw.len() {
+            *advances.last_mut().unwrap() = ink_end - origin;
+        } else {
+            ink_end = origin + advances.last().copied().unwrap_or_default();
+        }
+        let from = trimmed.chars().take_while(|c| c.is_whitespace()).count();
+        if from > 0 {
+            let offset = advances[from];
+            origin += offset;
+            advances.drain(..from);
+            for x in &mut advances {
+                *x -= offset;
+            }
+        }
+    }
+    let bbox = m
+        .rect(
+            origin * s.scale,
+            s.rise - 0.23 * s.size,
+            (ink_end - origin) * s.scale,
+            s.size * 1.08,
+        )
+        .clip();
     if bbox.w < 0.00001 || bbox.h < 0.00001 {
         return;
     }
-    page.index_run(&raw, bbox, &advances);
+    page.index_run(text, bbox, &advances);
     let blocks = &mut page.blocks;
-    let protected = font.is_some_and(|f| {
-        f.math || (f.italic && text.chars().count() == 1 && text.chars().all(char::is_alphabetic))
-    }) || s.rise.abs() > 0.2 * s.size.abs()
+    let protected = tagged_math
+        || font.is_some_and(|f| {
+            f.math
+                || (f.italic && text.chars().count() == 1 && text.chars().all(char::is_alphabetic))
+        })
+        || s.rise.abs() > 0.2 * s.size.abs()
         || m.1.abs() > m.0.abs() * 0.1
         || size < 3.
         || bbox.y < 0.025
         || bbox.bottom() > 0.98
         || text.contains(['∑', '∫', '√', '∂', '∇', '∏']);
     if !protected {
-        if let Some(nodes) = super::formula::split(&raw, bbox, size, &advances, None) {
+        if let Some(nodes) = super::formula::split(text, bbox, size, &advances, None) {
             blocks.extend(nodes);
             return;
         }
     }
     if let Some(prev) = blocks.last_mut() {
         let gap = (bbox.x - prev.bbox.right()) * width;
-        if (bbox.bottom() - prev.bbox.bottom()).abs() * height < 0.25 * size
+        if !protected
+            && (bbox.bottom() - prev.bbox.bottom()).abs() * height < 0.18 * size
             && gap >= -size * 0.6
             && gap < size * 0.85
             && prev.protected == protected
+            && !math_piece(text)
+            && !math_piece(&prev.text)
             && (size - prev.size).abs() < 0.25 * size
         {
             if gap > size * 0.14 {
@@ -205,6 +310,17 @@ fn show(items: &[Object], s: &mut State, font: Option<&Font>, page: &mut Page) {
         protected,
         bg: None,
     });
+}
+
+// A roman number, delimiter or operator between math-font runs can belong
+// to either adjacent formula. Keep its boundary until we see the whole row.
+fn math_piece(s: &str) -> bool {
+    !s.chars().any(char::is_alphabetic)
+        || s.starts_with(['=', '±', '≤', '≥', '≈', '∈', '∼'])
+        || matches!(
+            s,
+            "cos" | "sin" | "tan" | "log" | "exp" | "ln" | "lim" | "max" | "min"
+        )
 }
 
 pub(super) fn inherited<'a>(doc: &'a Document, mut id: ObjectId, key: &[u8]) -> Option<&'a Object> {
@@ -265,6 +381,9 @@ impl Scan<'_> {
             .and_then(|r| r.get_deref(b"XObject", self.doc).ok())
             .and_then(|v| v.as_dict().ok());
         let mut stack = vec![];
+        let mut tags = Vec::new();
+        let mut tagged_math = false;
+        let mut artifact = false;
         let mut path: Option<Rect> = None;
         let content = Content::decode(data).map_err(|e| format!("第 {no} 页内容流: {e}"))?;
         for op in content.operations {
@@ -272,6 +391,15 @@ impl Scan<'_> {
             let n = |i: usize| a.get(i).and_then(|o| o.as_float().ok()).unwrap_or_default();
             let matrix = || Matrix(n(0), n(1), n(2), n(3), n(4), n(5));
             match op.operator.as_str() {
+                "BMC" | "BDC" => {
+                    tags.push((tagged_math, artifact));
+                    match a.first().and_then(|v| v.as_name().ok()) {
+                        Some(b"Formula" | b"Math") => tagged_math = true,
+                        Some(b"Artifact") => artifact = true,
+                        _ => {}
+                    }
+                }
+                "EMC" => (tagged_math, artifact) = tags.pop().unwrap_or_default(),
                 "q" => stack.push(s.clone()),
                 "Q" => {
                     if let Some(state) = stack.pop() {
@@ -329,7 +457,15 @@ impl Scan<'_> {
                             .as_array()
                             .map(Vec::as_slice)
                             .unwrap_or(std::slice::from_ref(last));
-                        show(items, &mut s, font, self.page);
+                        let start = self.page.blocks.len();
+                        show(items, &mut s, font, self.page, tagged_math);
+                        if artifact {
+                            for b in &self.page.blocks[start..] {
+                                if b.bbox.y < 0.055 || b.bbox.bottom() > 0.945 {
+                                    self.page.obstacles.push(b.bbox);
+                                }
+                            }
+                        }
                     }
                 }
                 "Do" => {
@@ -509,6 +645,9 @@ fn parse_page(doc: &Document, no: u32, id: ObjectId) -> Result<(Page, bool), Str
             < 25;
     if !scanned {
         p.figures = figures(&p, &images, &paths);
+        p.obstacles.extend(p.figures.iter().map(|f| f.bbox));
+        p.obstacles
+            .extend(images.into_iter().filter(|r| r.w * r.h < 0.65));
     }
     for block in &mut p.blocks {
         let cx = block.bbox.x + block.bbox.w / 2.;
@@ -522,6 +661,7 @@ fn parse_page(doc: &Document, no: u32, id: ObjectId) -> Result<(Page, bool), Str
             }
         }
     }
+    p.runs = p.blocks.clone();
     // Fragments on the same baseline as a protected formula must not merge
     // with the next full-width line: its union would cover the formula.
     let mut boundaries = std::collections::HashSet::new();
@@ -538,7 +678,7 @@ fn parse_page(doc: &Document, no: u32, id: ObjectId) -> Result<(Page, bool), Str
 }
 
 /// Zero-regex match for `(?i)^\s*(fig(?:ure)?\.?|table|tab\.|algorithm|图|表)\s*\d+`
-fn is_caption(text: &str) -> bool {
+pub(crate) fn is_caption(text: &str) -> bool {
     let s = text.trim_start();
     if let Some(rest) = s.strip_prefix('图').or_else(|| s.strip_prefix('表')) {
         return rest
@@ -648,9 +788,10 @@ fn find_arxiv(text: &str) -> Option<String> {
 
 // Keep a caption intact across font changes, inline equations and wrapped
 // lines. Its following table cells or body paragraph are distinct blocks.
-fn caption_text(lines: &[Block], index: usize) -> String {
+fn caption_and_bbox(lines: &[Block], index: usize) -> (String, Rect) {
     let first = &lines[index];
     let mut last = first.bbox;
+    let mut bbox = first.bbox;
     let mut text = first.text.clone();
     for next in &lines[index + 1..] {
         let r = next.bbox;
@@ -669,20 +810,38 @@ fn caption_text(lines: &[Block], index: usize) -> String {
         }
         text.push_str(&next.text);
         last = r;
+        bbox = bbox.union(r);
     }
-    text
+    (text, bbox)
+}
+
+fn caption_prefix_fragment(text: &str) -> bool {
+    let text = text.trim();
+    ["figure", "fig", "table", "tab", "algorithm"]
+        .iter()
+        .any(|prefix| {
+            text.eq_ignore_ascii_case(prefix) || text.eq_ignore_ascii_case(&format!("{prefix}."))
+        })
+        || matches!(text, "图" | "表")
 }
 
 fn figures(p: &Page, images: &[Rect], paths: &[Rect]) -> Vec<Figure> {
     let mut output = vec![];
-    for (index, b) in p
-        .blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| is_caption(&v.text))
-    {
-        let table = b.text.to_ascii_lowercase().starts_with("tab") || b.text.starts_with('表');
-        let cap = b.bbox;
+    let mut captions = vec![];
+    for (index, block) in p.blocks.iter().enumerate() {
+        if is_caption(&block.text) {
+            let (text, rect) = caption_and_bbox(&p.blocks, index);
+            captions.push((text, rect));
+        } else if caption_prefix_fragment(&block.text) {
+            let (text, rect) = caption_and_bbox(&p.blocks, index);
+            if is_caption(&text) {
+                captions.push((text, rect));
+            }
+        }
+    }
+    for (caption, cap) in captions {
+        let lower = caption.to_ascii_lowercase();
+        let table = lower.starts_with("tab") || caption.starts_with('表');
         let distance = |r: Rect| {
             if table {
                 r.y - cap.bottom()
@@ -781,7 +940,7 @@ fn figures(p: &Page, images: &[Rect], paths: &[Rect]) -> Vec<Figure> {
             id: String::new(),
             page: p.no,
             kind: if table { "table" } else { "figure" }.into(),
-            caption: caption_text(&p.blocks, index),
+            caption,
             bbox,
             caption_zh: String::new(),
             img_path: String::new(),
@@ -889,6 +1048,8 @@ fn parse_inner(path: &Path, ocr: bool) -> Result<Paper, String> {
                         }
                     }
                     p.sort_words();
+                    p.runs = lines.clone();
+                    p.obstacles.clear();
                     p.blocks = lines;
                     p.blocks = paragraphs(p.blocks, &Default::default());
                 }
@@ -931,4 +1092,60 @@ fn parse_inner(path: &Path, ocr: bool) -> Result<Paper, String> {
             .map(|b| b.text.clone());
     }
     Ok(paper)
+}
+
+#[cfg(test)]
+mod caption_tests {
+    use super::*;
+
+    fn line(text: &str, x: f32, y: f32, w: f32) -> Block {
+        Block {
+            bbox: Rect { x, y, w, h: 0.01 },
+            text: text.into(),
+            size: 8.,
+            protected: false,
+            bg: None,
+        }
+    }
+
+    #[test]
+    fn caption_bounds_include_wrapped_lines_and_stop_at_body_text() {
+        let lines = vec![
+            line("Figure 1. Comparison of the methods", 0.2, 0.2, 0.4),
+            line("continues across this line", 0.2, 0.211, 0.3),
+            line("The next paragraph starts here", 0.2, 0.23, 0.5),
+        ];
+        let (caption, bbox) = caption_and_bbox(&lines, 0);
+        assert!(caption.contains("continues across this line"));
+        assert!(bbox.contains(0.25, 0.216));
+        assert!(!bbox.contains(0.25, 0.235));
+    }
+
+    #[test]
+    fn figure_detection_reassembles_split_caption_labels() {
+        let blocks = vec![
+            line("Figure", 0.10, 0.25, 0.04),
+            line("1.", 0.145, 0.25, 0.012),
+            line("Comparison of two methods", 0.162, 0.25, 0.22),
+        ];
+        let page = Page {
+            no: 1,
+            width: 600.,
+            height: 800.,
+            blocks,
+            ..Default::default()
+        };
+        let figures = figures(
+            &page,
+            &[Rect {
+                x: 0.10,
+                y: 0.10,
+                w: 0.45,
+                h: 0.12,
+            }],
+            &[],
+        );
+        assert_eq!(figures.len(), 1);
+        assert!(figures[0].caption.starts_with("Figure 1."));
+    }
 }

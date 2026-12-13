@@ -47,11 +47,11 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
         }
     }
     let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if clean.len() % 4 != 0 {
+    if !clean.len().is_multiple_of(4) {
         return Err("invalid base64 length".into());
     }
     let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    for chunk in clean.chunks_exact(4) {
+    for chunk in clean.as_chunks::<4>().0 {
         let a = val(chunk[0]).ok_or("invalid base64 char")?;
         let b = val(chunk[1]).ok_or("invalid base64 char")?;
         out.push((a << 2) | (b >> 4));

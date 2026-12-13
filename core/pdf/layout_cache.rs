@@ -4,7 +4,9 @@ use super::{Block, Page, Paper, Rect, TocItem, Word};
 use crate::db::Database;
 use crate::util::{zstd_compress, zstd_decompress};
 
-const MAGIC: [u8; 4] = *b"PLL4";
+// Older snapshots contain only merged paragraphs. Reparse the immutable
+// original once so opening from cache produces the same formulas as import.
+const MAGIC: [u8; 4] = *b"PLL5";
 
 #[inline]
 fn q16(v: f32) -> u16 {
@@ -89,17 +91,22 @@ fn encode_page(page: &Page, toc: Option<&[TocItem]>) -> Result<Vec<u8>, String> 
         put_str(&mut buf, &item.title);
     }
 
-    // Blocks
-    put_u32(&mut buf, page.blocks.len() as u32);
-    for b in &page.blocks {
-        put_rect(&mut buf, b.bbox);
-        put_f32(&mut buf, b.size);
-        let flags = (b.protected as u8) | ((b.bg.is_some() as u8) << 1);
-        buf.push(flags);
-        if let Some(rgb) = b.bg {
-            buf.extend_from_slice(&rgb);
+    for blocks in [&page.blocks, &page.runs] {
+        put_u32(&mut buf, blocks.len() as u32);
+        for b in blocks {
+            put_rect(&mut buf, b.bbox);
+            put_f32(&mut buf, b.size);
+            let flags = (b.protected as u8) | ((b.bg.is_some() as u8) << 1);
+            buf.push(flags);
+            if let Some(rgb) = b.bg {
+                buf.extend_from_slice(&rgb);
+            }
+            put_str(&mut buf, &b.text);
         }
-        put_str(&mut buf, &b.text);
+    }
+    put_u32(&mut buf, page.obstacles.len() as u32);
+    for &rect in &page.obstacles {
+        put_rect(&mut buf, rect);
     }
 
     // Words
@@ -139,31 +146,39 @@ fn decode_page(blob: &[u8]) -> Option<(Page, Vec<TocItem>)> {
         toc.push(TocItem { level, title, page });
     }
 
-    let blk_len = cur.u32()? as usize;
-    let mut blocks = Vec::with_capacity(blk_len);
-    for _ in 0..blk_len {
-        let bbox = cur.rect()?;
-        let size = cur.f32()?;
-        let flags = cur.u8()?;
-        let protected = (flags & 1) != 0;
-        let bg = if (flags & 2) != 0 {
-            let b = cur.take(3)?;
-            Some([b[0], b[1], b[2]])
-        } else {
-            None
-        };
-        let text = cur.str()?;
-        blocks.push(Block {
-            bbox,
-            text,
-            size,
-            protected,
-            bg,
-        });
-    }
+    let mut read_blocks = || -> Option<Vec<Block>> {
+        let blk_len = cur.u32()? as usize;
+        let mut blocks = Vec::with_capacity(blk_len.min(cur.0.len() / 15));
+        for _ in 0..blk_len {
+            let bbox = cur.rect()?;
+            let size = cur.f32()?;
+            let flags = cur.u8()?;
+            let protected = (flags & 1) != 0;
+            let bg = if (flags & 2) != 0 {
+                let b = cur.take(3)?;
+                Some([b[0], b[1], b[2]])
+            } else {
+                None
+            };
+            let text = cur.str()?;
+            blocks.push(Block {
+                bbox,
+                text,
+                size,
+                protected,
+                bg,
+            });
+        }
+        Some(blocks)
+    };
+    let blocks = read_blocks()?;
+    let runs = read_blocks()?;
+    let obstacles = (0..cur.u32()?)
+        .map(|_| cur.rect())
+        .collect::<Option<Vec<_>>>()?;
 
     let word_len = cur.u32()? as usize;
-    let mut words = Vec::with_capacity(word_len);
+    let mut words = Vec::with_capacity(word_len.min(cur.0.len() / 11));
     for _ in 0..word_len {
         let bbox = cur.rect()?;
         let slen = cur.u8()? as usize;
@@ -182,6 +197,8 @@ fn decode_page(blob: &[u8]) -> Option<(Page, Vec<TocItem>)> {
         width,
         height,
         blocks,
+        runs,
+        obstacles,
         words,
         ..Default::default()
     };

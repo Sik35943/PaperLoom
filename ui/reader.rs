@@ -1,6 +1,7 @@
 use super::*;
 use annotations::Annotations;
 use paperloom_core::db::ChatMessage;
+use paperloom_core::translate::layout::Layout as TextFlowLayout;
 use pdf::renderer::Renderer;
 use selection::SelectedText;
 use std::collections::HashSet;
@@ -14,8 +15,15 @@ pub struct Tile {
 }
 pub(super) struct PlacedBlock {
     pub(super) source: Delta,
-    pub(super) size: f32,
-    pub(super) lines: SharedString,
+    pub(super) layout: TextFlowLayout,
+}
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub(super) struct MathTile {
+    id: String,
+    page: u32,
+    index: usize,
+    source: [u32; 4],
+    width: u32,
 }
 #[derive(Default)]
 pub(super) struct Overlays(HashMap<u32, Vec<PlacedBlock>>);
@@ -30,12 +38,11 @@ impl Overlays {
             let Some(page) = doc.pages.get(source.page.saturating_sub(1) as usize) else {
                 continue;
             };
-            let (size, lines) = source.layout(page.width, page.height);
-            self.0.entry(source.page).or_default().push(PlacedBlock {
-                source,
-                size,
-                lines: lines.join("\n").into(),
-            });
+            let layout = source.typeset(page.width, page.height);
+            self.0
+                .entry(source.page)
+                .or_default()
+                .push(PlacedBlock { source, layout });
         }
     }
     pub(super) fn page(&self, no: u32) -> &[PlacedBlock] {
@@ -53,7 +60,11 @@ pub struct Reader {
     pub annotations: Annotations,
     pub target: Option<Rect>,
     pub tiles: HashMap<Tile, Arc<RenderImage>>,
+    pub(super) math_tiles: HashMap<MathTile, Arc<RenderImage>>,
     pending: HashSet<Tile>,
+    math_pending: HashSet<MathTile>,
+    math_wanted: HashSet<MathTile>,
+    math_failed: HashSet<MathTile>,
     wanted: HashSet<Tile>,
     failed: HashSet<Tile>,
     pub(super) original: Arc<Renderer>,
@@ -138,7 +149,11 @@ impl Reader {
             x: 0.,
             selection: None,
             tiles: HashMap::new(),
+            math_tiles: HashMap::new(),
             pending: HashSet::new(),
+            math_pending: HashSet::new(),
+            math_wanted: HashSet::new(),
+            math_failed: HashSet::new(),
             wanted: HashSet::new(),
             failed: HashSet::new(),
             panes: Default::default(),
@@ -210,6 +225,15 @@ fn frame(
     let data = renderer.tile(key.page, bbox, width)?;
     Ok(Arc::new(RenderImage::new(vec![image::Frame::new(data)])))
 }
+fn math_frame(
+    renderer: &Renderer,
+    page: u32,
+    source: Rect,
+    width: u32,
+) -> Result<Arc<RenderImage>, String> {
+    let data = renderer.tile(page, source, width)?;
+    Ok(Arc::new(RenderImage::new(vec![image::Frame::new(data)])))
+}
 impl Desktop {
     fn schedule(&mut self, visible: HashMap<Tile, (Rect, u32)>, cx: &mut Context<Self>) {
         let Some(r) = &mut self.reader else {
@@ -262,6 +286,62 @@ impl Desktop {
                             }
                         }
                         cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+    fn schedule_math(&mut self, visible: HashMap<MathTile, (u32, Rect)>, cx: &mut Context<Self>) {
+        let Some(r) = &mut self.reader else {
+            return;
+        };
+        let revision = self.generation;
+        r.math_wanted = visible.keys().cloned().collect();
+        r.math_failed.retain(|key| r.math_wanted.contains(key));
+        r.math_tiles.retain(|key, image| {
+            if r.math_wanted.contains(key) {
+                true
+            } else {
+                cx.drop_image(image.clone(), None);
+                false
+            }
+        });
+        for (key, (page, source)) in visible {
+            if r.math_pending.len() >= 2 {
+                break;
+            }
+            if r.math_tiles.contains_key(&key)
+                || r.math_failed.contains(&key)
+                || !r.math_pending.insert(key.clone())
+            {
+                continue;
+            }
+            let engine = r.original.clone();
+            let task_key = key.clone();
+            let task = cx
+                .background_executor()
+                .spawn(async move { math_frame(&engine, page, source, task_key.width) });
+            cx.spawn(async move |view, cx| {
+                let result = task.await;
+                let _ = view.update(cx, |this, cx| {
+                    if this.generation != revision {
+                        return;
+                    }
+                    if let Some(reader) = &mut this.reader {
+                        reader.math_pending.remove(&key);
+                        if reader.math_wanted.contains(&key) {
+                            match result {
+                                Ok(img) => {
+                                    reader.math_tiles.insert(key, img);
+                                }
+                                Err(e) => {
+                                    reader.math_failed.insert(key);
+                                    this.status = e;
+                                }
+                            }
+                            cx.notify();
+                        }
                     }
                 });
             })
@@ -424,6 +504,7 @@ impl Desktop {
             .min_h_0()
             .when(vertical, |d| d.flex_col());
         let mut visible = HashMap::new();
+        let mut visible_math: HashMap<MathTile, (u32, Rect)> = HashMap::new();
         let mut sel_anchor: Option<(f32, f32, f32)> = None;
         for pane_ix in 0..if paired { 2 } else { 1 } {
             let translated = self.mode == 2 || (dual && pane_ix == 1);
@@ -599,9 +680,8 @@ impl Desktop {
                     }
                     top += 1;
                 }
-                let mut layouts = Vec::new();
                 if translated && r.legacy.is_none() {
-                    for (index, block) in r.overlays.page(no).iter().enumerate() {
+                    for block in r.overlays.page(no) {
                         let bbox = block.source.rect;
                         if bbox.bottom() * h + y < 0.
                             || bbox.y * h + y > vh
@@ -610,26 +690,86 @@ impl Desktop {
                         {
                             continue;
                         }
-                        let font = block.size * width / p.width;
+                        if block.layout.overflow {
+                            sheet = sheet.child(
+                                div()
+                                    .absolute()
+                                    .left(px(bbox.x * width + 4.))
+                                    .top(px(bbox.y * h + 4.))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(rgb(0xb45309))
+                                    .text_color(white())
+                                    .text_size(px(11.))
+                                    .child("原文保留 · 译文排版空间不足"),
+                            );
+                            continue;
+                        }
+                        let font = block.layout.size * width / p.width;
                         let bg_col = match block.source.bg {
                             Some([r, g, b]) => {
                                 rgb(((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
                             }
                             None => rgb(0xffffff),
                         };
-                        let text = StyledText::new(block.lines.clone());
-                        layouts.push((index, text.layout().clone()));
-                        sheet = sheet.child(
-                            region(bbox, width, h)
-                                .bg(bg_col)
-                                .overflow_hidden()
-                                .text_color(black())
-                                .font_family(if cfg!(windows) { "SimSun" } else { "Songti SC" })
-                                .text_size(px(font))
-                                .line_height(px(font * 1.22))
-                                .whitespace_nowrap()
-                                .child(text),
-                        );
+                        // White-masking the paragraph, then paint each text run
+                        // and a fresh crop of each immutable source equation.
+                        sheet = sheet.child(region(bbox, width, h).bg(bg_col).overflow_hidden());
+                        for (mi, run) in block.layout.runs.iter().enumerate() {
+                            if run.source.is_some() {
+                                let Some(src) = run.source else { continue };
+                                let area = run.rect;
+                                if area.bottom() * h + y < 0. || area.y * h + y > vh {
+                                    continue;
+                                }
+                                let src = src.clip();
+                                let key = MathTile {
+                                    id: block.source.id.clone(),
+                                    page: no,
+                                    index: mi,
+                                    source: [
+                                        src.x.to_bits(),
+                                        src.y.to_bits(),
+                                        src.w.to_bits(),
+                                        src.h.to_bits(),
+                                    ],
+                                    width: (run.rect.w * width * density).round().clamp(12., 4096.)
+                                        as u32,
+                                };
+                                visible_math.insert(key.clone(), (no, src));
+                                if let Some(bitmap) = r.math_tiles.get(&key) {
+                                    sheet = sheet.child(
+                                        img(bitmap.clone())
+                                            .absolute()
+                                            .left(px(area.x * width))
+                                            .top(px(area.y * h))
+                                            .w(px(area.w * width))
+                                            .h(px(area.h * h)),
+                                    );
+                                } else {
+                                    sheet = sheet.child(region(area, width, h).bg(bg_col));
+                                }
+                            } else if let Some(text) = block.source.zh.get(run.range.clone()) {
+                                let mut label = div()
+                                    .absolute()
+                                    .left(px(run.rect.x * width))
+                                    .top(px(run.rect.y * h))
+                                    .w(px((run.rect.w * width).max(1.)))
+                                    .h(px((run.rect.h * h).max(1.)))
+                                    .overflow_hidden()
+                                    .text_color(black())
+                                    .font_family(if cfg!(windows) { "SimSun" } else { "Songti SC" })
+                                    .text_size(px(font))
+                                    .line_height(px(font * 1.16))
+                                    .whitespace_nowrap()
+                                    .child(StyledText::new(text.to_owned()));
+                                if block.source.flow.as_ref().is_some_and(|f| f.heading) {
+                                    label = label.font_weight(FontWeight::SEMIBOLD);
+                                }
+                                sheet = sheet.child(label);
+                            }
+                        }
                     }
                 }
                 for mark in r.annotations.page(no, translated) {
@@ -689,8 +829,15 @@ impl Desktop {
                 } else if self.gesture.hand {
                     sheet = sheet.cursor(CursorStyle::OpenHand);
                 }
-                if !layouts.is_empty() {
+                if translated && r.legacy.is_none() && !r.overlays.page(no).is_empty() {
                     let b_down = bounds.clone();
+                    let layout_runs = r
+                        .overlays
+                        .page(no)
+                        .iter()
+                        .enumerate()
+                        .map(|(index, b)| (index, b.source.zh.clone(), b.layout.clone()))
+                        .collect::<Vec<_>>();
                     sheet = theme::dmousedown(
                         sheet,
                         MouseButton::Left,
@@ -705,10 +852,9 @@ impl Desktop {
                                 return;
                             };
                             reader.selection = None;
-                            if let Some(drag) = translated_selection::TextDrag::start(
+                            if let Some(drag) = translated_selection::TextDrag::start_flow(
                                 b_down.get(),
-                                &layouts,
-                                reader.overlays.page(no),
+                                &layout_runs,
                                 e.position,
                             ) {
                                 this.gesture.translation = Some(drag);
@@ -1020,6 +1166,7 @@ impl Desktop {
             .as_ref()
             .is_some_and(|s| !s.content.rects.is_empty());
         self.schedule(visible, cx);
+        self.schedule_math(visible_math, cx);
         let group = || {
             div()
                 .flex()

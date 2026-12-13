@@ -1,7 +1,10 @@
+mod academic;
 pub mod align;
+mod article;
 pub mod client;
 pub mod delta;
 mod inline;
+pub mod layout;
 use crate::{
     db::Database,
     pdf::{err, Paper},
@@ -97,36 +100,59 @@ pub fn selected(spec: Option<&str>, paper: &Paper, skip: bool) -> Result<BTreeSe
     }
     Ok(result)
 }
-fn work(paper: &Paper, selected: &BTreeSet<u32>, precise: bool) -> Vec<Vec<Unit>> {
+enum Batch {
+    Academic(Vec<article::Paragraph>),
+    Free(Vec<Unit>),
+}
+impl Batch {
+    fn page(&self) -> u32 {
+        match self {
+            Self::Academic(ps) => ps[0].delta.page,
+            Self::Free(us) => us[0].spans[0].page,
+        }
+    }
+}
+fn work(paper: &Paper, selected: &BTreeSet<u32>, options: &Options) -> Vec<Batch> {
+    if options.config.format != "fast_free" {
+        return academic::work(paper, selected, options.precise);
+    }
     let mut batches = vec![];
     for page in paper.pages.iter().filter(|p| selected.contains(&p.no)) {
         let mut batch = vec![];
         let mut count = 0;
         let mut i = 0;
         while i < page.blocks.len() {
-            let Some(unit) = Unit::at(page, &mut i, precise) else {
+            let Some(unit) = Unit::at(page, &mut i, options.precise) else {
                 continue;
             };
             let n = unit.source().chars().count();
             if !batch.is_empty() && (count + n > 2200 || batch.len() >= 10) {
-                batches.push(std::mem::take(&mut batch));
+                batches.push(Batch::Free(std::mem::take(&mut batch)));
                 count = 0;
             }
             batch.push(unit);
             count += n;
         }
         if !batch.is_empty() {
-            batches.push(batch);
+            batches.push(Batch::Free(batch));
         }
     }
     batches
 }
 async fn translate_batch(
-    mut batch: Vec<Unit>,
+    batch: Batch,
     engine: &Translator,
     db: &Database,
     ignore: bool,
+    page: &crate::pdf::Page,
+    precise: bool,
 ) -> Result<Vec<Delta>, String> {
+    let mut batch = match batch {
+        Batch::Free(items) => items,
+        Batch::Academic(items) => {
+            return academic::translate(items, engine, db, ignore, page, precise).await
+        }
+    };
     let mut sources = Vec::new();
     let mut pending = Vec::new();
     for (i, unit) in batch.iter_mut().enumerate() {
@@ -180,20 +206,16 @@ async fn translate_batch(
 // Only the nearest predecessor/successor of the viewport can be next.
 // Preserve document order within a page, even when the viewport changes.
 #[derive(Default)]
-struct PageQueue(BTreeMap<u32, VecDeque<Vec<Unit>>>);
+struct PageQueue(BTreeMap<u32, VecDeque<Batch>>);
 impl PageQueue {
-    fn new(batches: Vec<Vec<Unit>>) -> Self {
+    fn new(batches: Vec<Batch>) -> Self {
         let mut queue = Self::default();
         for batch in batches {
-            queue
-                .0
-                .entry(batch[0].spans[0].page)
-                .or_default()
-                .push_back(batch);
+            queue.0.entry(batch.page()).or_default().push_back(batch);
         }
         queue
     }
-    fn take(&mut self, current: u32) -> Option<Vec<Unit>> {
+    fn take(&mut self, current: u32) -> Option<Batch> {
         let page = self
             .0
             .range(..=current)
@@ -221,7 +243,7 @@ pub async fn run(
     mut progress: impl FnMut(u32, &[Delta]),
 ) -> Result<bool, String> {
     let selected = selected(options.pages.as_deref(), paper, options.skip_references)?;
-    let batches = work(paper, &selected, options.precise);
+    let batches = work(paper, &selected, &options);
     let total = batches.len();
     if total == 0 {
         return Err("所选页面未找到可翻译的段落".into());
@@ -251,7 +273,18 @@ pub async fn run(
             let Some(batch) = queue.take(current) else {
                 break;
             };
-            tasks.push(translate_batch(batch, &engine, db, options.ignore_cache));
+            let page = paper
+                .pages
+                .get(batch.page().saturating_sub(1) as usize)
+                .ok_or("缺少原文页面")?;
+            tasks.push(translate_batch(
+                batch,
+                &engine,
+                db,
+                options.ignore_cache,
+                page,
+                options.precise,
+            ));
         }
         let cancel_fut = control.cancel_rx.recv();
         let next_fut = tasks.next();
@@ -269,7 +302,15 @@ pub async fn run(
     if control.is_cancelled() {
         return Ok(true);
     }
-    output.sort_by_key(|d| d.page);
+    output.sort_by(|a, b| {
+        a.page.cmp(&b.page).then_with(|| {
+            if a.flow.is_some() && b.flow.is_some() {
+                a.id.cmp(&b.id)
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+    });
     delta::save(dir, &output).map_err(err)?;
     Ok(false)
 }
@@ -280,13 +321,15 @@ mod tests {
     use crate::pdf::{Block, Page, Rect};
     #[test]
     fn page_ranges_are_checked_before_translation() {
-        let mut paper = Paper::default();
-        paper.pages = (1..=8)
-            .map(|no| Page {
-                no,
-                ..Default::default()
-            })
-            .collect();
+        let paper = Paper {
+            pages: (1..=8)
+                .map(|no| Page {
+                    no,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
         assert_eq!(
             selected(Some(" 1，3–5、4；7～8 "), &paper, false).unwrap(),
             BTreeSet::from([1, 3, 4, 5, 7, 8])

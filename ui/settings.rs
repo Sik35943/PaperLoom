@@ -2622,7 +2622,11 @@ impl Desktop {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgb(pal.muted))
-                                    .child("PaperLoom v1.1.0 · 纯 Rust 原生引擎 · GNU AGPL-3.0"),
+                                    .child(concat!(
+                                        "PaperLoom v",
+                                        env!("CARGO_PKG_VERSION"),
+                                        " · 纯 Rust 原生引擎 · GNU AGPL-3.0"
+                                    )),
                             )
                             .child(
                                 div()

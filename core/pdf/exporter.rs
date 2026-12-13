@@ -4,6 +4,63 @@ use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+// Use a single immutable Form XObject per page. Its resources must be a
+// snapshot from before adding the form itself, avoiding a reference cycle.
+fn source_form(
+    doc: &mut Document,
+    id: ObjectId,
+    resources: &mut Dictionary,
+    bounds: [f32; 4],
+) -> Result<String, String> {
+    let stream = doc.get_page_content_with_limit(id, 64 << 20).map_err(err)?;
+    let bbox = bounds.into_iter().map(Object::from).collect::<Vec<_>>();
+    let form = doc.add_object(Stream::new(
+        dictionary! {
+            "Type"=>"XObject","Subtype"=>"Form","FormType"=>1,"BBox"=>bbox,
+            "Resources"=>resources.clone()
+        },
+        stream,
+    ));
+    let mut objects = resources
+        .get_deref(b"XObject", doc)
+        .and_then(Object::as_dict)
+        .cloned()
+        .unwrap_or_default();
+    let mut name = String::from("PLSource");
+    while objects.has(name.as_bytes()) {
+        name.push('X');
+    }
+    objects.set(name.as_bytes(), form);
+    resources.set("XObject", objects);
+    Ok(name)
+}
+
+fn overflow_note(
+    doc: &mut Document,
+    id: ObjectId,
+    block: &Delta,
+    x: f32,
+    y: f32,
+) -> Result<(), String> {
+    let mut annots = doc
+        .get_dictionary(id)
+        .map_err(err)?
+        .get_deref(b"Annots", doc)
+        .and_then(Object::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let note = doc.add_object(dictionary! {
+        "Type"=>"Annot","Subtype"=>"Text","Name"=>"Comment","Open"=>false,
+        "Rect"=>vec![x.into(),(y-12.).into(),(x+12.).into(),y.into()],
+        "T"=>lopdf::text_string("PaperLoom 译文"), "Contents"=>lopdf::text_string(&block.zh)
+    });
+    annots.push(Object::Reference(note));
+    doc.get_dictionary_mut(id)
+        .map_err(err)?
+        .set("Annots", annots);
+    Ok(())
+}
+
 fn font(doc: &mut Document, blocks: &[Delta]) -> Result<(ObjectId, BTreeMap<char, u16>), String> {
     let data = crate::translate::delta::system_font_data()
         .ok_or_else(|| "找不到可嵌入的中文系统字体".to_owned())?;
@@ -93,22 +150,53 @@ pub fn synthesize_translated_pdf(
             .and_then(|o| o.as_dict().ok())
             .cloned()
             .unwrap_or_default();
+        let need_form = items
+            .clone()
+            .any(|b| b.flow.as_ref().is_some_and(|f| !f.math.is_empty()));
+        let form = if need_form {
+            source_form(&mut doc, id, &mut resources, [left, bottom, right, top])?
+        } else {
+            String::new()
+        };
         let mut fonts = resources
             .get_deref(b"Font", &doc)
             .and_then(Object::as_dict)
             .cloned()
             .unwrap_or_else(|_| Dictionary::new());
-        fonts.set("PLSubset", font);
+        let mut font_name = String::from("PLSubset");
+        while fonts.has(font_name.as_bytes()) {
+            font_name.push('X');
+        }
+        fonts.set(font_name.as_bytes(), font);
         resources.set("Font", fonts);
         doc.get_dictionary_mut(id)
             .map_err(err)?
             .set("Resources", resources);
-        let mut masks = String::from("q\n");
+        // Source graphics state (CTM, clipping, text rendering mode) must
+        // never leak into the overlay, even in PDFs without a trailing Q.
+        let guard = doc.add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
+        let mut contents = vec![Object::Reference(guard)];
+        contents.extend(doc.get_page_contents(id).into_iter().map(Object::Reference));
+        doc.get_dictionary_mut(id)
+            .map_err(err)?
+            .set("Contents", contents);
+        let mut masks = String::from("\nQ\nq\n");
         let mut last_bg: Option<[u8; 3]> = None;
         let mut text = String::from("0 g\n");
         for block in items {
             let r = block.rect.clip();
             if r.w <= 0. || r.h <= 0. {
+                continue;
+            }
+            let layout = block.typeset(w, h);
+            if layout.overflow {
+                overflow_note(
+                    &mut doc,
+                    id,
+                    block,
+                    (left + r.x * w - 14.).max(left),
+                    top - r.y * h,
+                )?;
                 continue;
             }
             let bg = block.bg.unwrap_or([255, 255, 255]);
@@ -137,12 +225,31 @@ pub fn synthesize_translated_pdf(
                 h * r.h
             )
             .unwrap();
-            let (size, lines) = block.layout(w, h);
-            for (i, line) in lines.iter().enumerate() {
-                let ty = y - size * (0.94 + 1.22 * i as f32);
+            let size = layout.size;
+            let heading = block.flow.as_ref().is_some_and(|f| f.heading);
+            for run in layout.runs {
+                let target = run.rect;
+                let x = left + target.x * w;
+                if let Some(src) = run.source {
+                    if src.w <= 0. || src.h <= 0. {
+                        continue;
+                    }
+                    let y = top - target.bottom() * h;
+                    let scale = target.w / src.w;
+                    let dx = x - scale * (left + src.x * w);
+                    let dy = y - scale * (top - src.bottom() * h);
+                    writeln!(text,"q {x:.4} {y:.4} {:.4} {:.4} re W n {scale:.6} 0 0 {scale:.6} {dx:.5} {dy:.5} cm /{form} Do Q",target.w*w,target.h*h).unwrap();
+                    continue;
+                }
+                let line = &block.zh[run.range];
+                let ty = top - run.baseline * h;
+                if heading {
+                    write!(text, "q 0 G {:.3} w 1 J 1 j ", size * 0.027).unwrap();
+                }
                 write!(
                     text,
-                    "BT /PLSubset {size:.3} Tf 1 0 0 1 {x:.3} {ty:.3} Tm <"
+                    "BT /{font_name} {size:.3} Tf {} Tr 1 0 0 1 {x:.3} {ty:.3} Tm <",
+                    if heading { 2 } else { 0 }
                 )
                 .unwrap();
                 for ch in line.chars() {
@@ -150,7 +257,7 @@ pub fn synthesize_translated_pdf(
                         write!(text, "{code:04X}").unwrap();
                     }
                 }
-                text.push_str("> Tj ET\n");
+                text.push_str(if heading { "> Tj ET Q\n" } else { "> Tj ET\n" });
             }
         }
         masks.push_str(&text);

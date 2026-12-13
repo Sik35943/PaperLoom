@@ -383,9 +383,9 @@ fn extract_anchors(s: &str, glossary: Option<&Glossary>) -> HashSet<String> {
         tok.clear();
     };
     for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() {
-            tok.push(ch);
-        } else if ch == '.' && !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()) {
+        if ch.is_ascii_alphanumeric()
+            || (ch == '.' && !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()))
+        {
             tok.push(ch);
         } else {
             flush(&mut tok, &mut set);
@@ -1104,7 +1104,7 @@ pub struct LinkedResult {
 /// Compute tight opposite-pane highlight rectangles for a selection on `page`.
 pub fn linked_selection_rects(
     page: &Page,
-    blocks: &[(&Delta, f32, &str)],
+    blocks: &[(&Delta, &super::layout::Layout)],
     selected_translated: bool,
     selected_rects: &[Rect],
     selected_text: &str,
@@ -1121,7 +1121,7 @@ pub fn linked_selection_rects(
     let mut all_refined = true;
     let mut matched_blocks = 0usize;
 
-    for &(delta, size, lines) in blocks {
+    for &(delta, layout) in blocks {
         let area = delta.rect;
         let overlaps = selected_rects.iter().any(|r| {
             let cx = r.x + r.w * 0.5;
@@ -1145,14 +1145,7 @@ pub fn linked_selection_rects(
 
         if selected_translated {
             // Translated Chinese -> Original English
-            let Some(zh_range) = delta.locate_zh_range(
-                page.width,
-                page.height,
-                size,
-                lines,
-                selected_rects,
-                selected_text,
-            ) else {
+            let Some(zh_range) = layout.locate(&delta.zh, selected_rects, selected_text) else {
                 out.push(area);
                 continue;
             };
@@ -1210,7 +1203,7 @@ pub fn linked_selection_rects(
                 continue;
             };
             all_refined &= aligned.refined;
-            let rects = delta.span_rects(page.width, page.height, size, lines, aligned.range);
+            let rects = layout.span_rects(&delta.zh, aligned.range);
             if !rects.is_empty() {
                 out.extend(rects);
             } else {
@@ -1410,6 +1403,7 @@ mod tests {
             zh: SAMPLE_ZH.into(),
             size: 10.5,
             bg: None,
+            flow: None,
         };
         let (size, lines_vec) = delta.layout(595., 842.);
         let lines = lines_vec.join("\n");

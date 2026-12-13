@@ -1,6 +1,7 @@
 # Local Rust tools and build outputs
 /.toolchain/
 /target/
+/tmp/pdfs/
 *.log
 
 # Libraries, settings and local database copies

@@ -1,127 +1,131 @@
-//! Select the same glyphs that GPUI painted, including punctuation, Latin
-//! runs and wrapping. Keep line layouts for the duration of one drag only.
+//! Selection geometry comes from the same paragraph compositor used to paint
+//! translated text and formulas. This keeps text, formulas and linked highlights
+//! on one coordinate model.
 use super::*;
+use paperloom_core::translate::layout::{Layout as TextFlowLayout, Run};
 use selection::{PageBox, SelectedText};
+use std::ops::Range;
 
-struct Row {
+#[derive(Clone)]
+pub(super) struct FlowHit {
     block: usize,
-    zh_start: usize,
+    overlay: usize,
+    range: Range<usize>,
+}
+
+struct BlockFlow {
+    overlay: usize,
     text: String,
-    rect: Rect,
-    line: Arc<LineLayout>,
-    hard_break: bool,
+    layout: TextFlowLayout,
+}
+
+struct Segment {
+    block: usize,
+    run: Run,
 }
 
 pub(super) struct TextDrag {
-    page: PageBox,
-    rows: Vec<Row>,
-    anchor: (usize, usize),
+    pub page: PageBox,
+    blocks: Vec<BlockFlow>,
+    segments: Vec<Segment>,
+    pub anchor: FlowHit,
 }
 impl TextDrag {
-    pub fn start(
+    pub fn start_flow(
         page: PageBox,
-        layouts: &[(usize, TextLayout)],
-        blocks: &[reader::PlacedBlock],
+        blocks: &[(usize, String, TextFlowLayout)],
         at: Point<Pixels>,
     ) -> Option<Self> {
-        let mut rows = Vec::new();
-        for (block, layout) in layouts {
-            let placed = blocks.get(*block)?;
-            let bounds = layout.bounds();
-            let h = f32::from(layout.line_height());
-            let zh_base = placed.source.zh.as_ptr() as usize;
-            let mut remaining = placed.source.zh.as_str();
-            for (i, (text, line)) in placed
-                .lines
-                .split('\n')
-                .zip(layout.line_layouts())
-                .enumerate()
-            {
-                let hard_break = i > 0 && remaining.starts_with('\n');
-                if hard_break {
-                    remaining = &remaining[1..];
+        let mut flow_blocks = Vec::with_capacity(blocks.len());
+        let mut segments = Vec::new();
+        for (overlay, text, layout) in blocks {
+            let block = flow_blocks.len();
+            for run in &layout.runs {
+                if text.get(run.range.clone()).is_some() {
+                    segments.push(Segment {
+                        block,
+                        run: run.clone(),
+                    });
                 }
-                let zh_start = (remaining.as_ptr() as usize).saturating_sub(zh_base);
-                remaining = remaining.strip_prefix(text).unwrap_or_default();
-                if text.is_empty() {
-                    continue;
-                }
-                let rect = Rect {
-                    x: (f32::from(bounds.left()) - page.x) / page.w,
-                    y: (f32::from(bounds.top()) + i as f32 * h - page.y) / page.h,
-                    w: f32::from(line.unwrapped_layout.width) / page.w,
-                    h: h / page.h,
-                };
-                rows.push(Row {
-                    block: *block,
-                    zh_start,
-                    text: text.to_owned(),
-                    rect,
-                    line: line.unwrapped_layout.clone(),
-                    hard_break,
-                });
             }
+            flow_blocks.push(BlockFlow {
+                overlay: *overlay,
+                text: text.clone(),
+                layout: layout.clone(),
+            });
         }
-        if rows.is_empty() {
+        if segments.is_empty() {
             return None;
         }
         let mut drag = Self {
             page,
-            rows,
-            anchor: (0, 0),
+            blocks: flow_blocks,
+            segments,
+            anchor: FlowHit {
+                block: 0,
+                overlay: 0,
+                range: 0..0,
+            },
         };
         drag.anchor = drag.hit(at, true)?;
         Some(drag)
     }
-    fn hit(&self, at: Point<Pixels>, strict: bool) -> Option<(usize, usize)> {
+
+    fn hit(&self, at: Point<Pixels>, strict: bool) -> Option<FlowHit> {
         let (x, y) = self.page.normalized(at);
-        let (i, row) = self
-            .rows
+        let (_, segment, _) = self
+            .segments
             .iter()
             .enumerate()
-            .filter_map(|(i, row)| {
-                let r = row.rect;
-                let dx = (r.x - x).max(x - r.right()).max(0.) * self.page.w;
-                let dy = (y - r.y - r.h * 0.5).abs() * self.page.h;
-                if strict && (dx > 6. || dy > r.h * self.page.h * 0.8) {
+            .filter_map(|(i, segment)| {
+                let rect = segment.run.rect;
+                let dx = (rect.x - x).max(x - rect.right()).max(0.) * self.page.w;
+                let dy = (y - rect.y - rect.h * 0.5).abs() * self.page.h;
+                if strict && (dx > 6. || dy > rect.h * self.page.h * 0.8) {
                     return None;
                 }
-                // Prefer the current line even when dragging beyond its last glyph.
-                Some((i, row, dy * 4. + dx.min(64.) * 0.35))
+                Some((i, segment, dy * 4. + dx.min(64.) * 0.35))
             })
-            .min_by(|a, b| a.2.total_cmp(&b.2))
-            .map(|(i, r, _)| (i, r))?;
-        let offset = row
-            .line
-            .index_for_x(px((x - row.rect.x) * self.page.w))
-            .unwrap_or_else(|| row.text.char_indices().next_back().unwrap().0);
-        Some((i, offset))
+            .min_by(|a, b| a.2.total_cmp(&b.2))?;
+        let block = &self.blocks[segment.block];
+        let run = &segment.run;
+        let range = if run.source.is_some() {
+            run.range.clone()
+        } else {
+            let offset = run.offset_for_x(&block.text, x);
+            let end = offset + block.text.get(offset..)?.chars().next()?.len_utf8();
+            offset..end
+        };
+        Some(FlowHit {
+            block: segment.block,
+            overlay: block.overlay,
+            range,
+        })
     }
-    fn selected(&self, end: (usize, usize)) -> Option<SelectedText> {
-        let (first, start) = self.anchor.min(end);
-        let (last, stop) = self.anchor.max(end);
-        let mut content = pdf::Selection::default();
-        for (i, row) in self.rows.iter().enumerate().take(last + 1).skip(first) {
-            let a = if i == first { start } else { 0 };
-            let b = if i == last {
-                stop + row.text.get(stop..)?.chars().next()?.len_utf8()
+
+    fn selected(&self, end: &FlowHit) -> Option<SelectedText> {
+        let (first, first_range, last, last_range) =
+            if (self.anchor.block, self.anchor.range.start) <= (end.block, end.range.start) {
+                (self.anchor.block, &self.anchor.range, end.block, &end.range)
             } else {
-                row.text.len()
+                (end.block, &end.range, self.anchor.block, &self.anchor.range)
             };
-            if i > first && (row.block != self.rows[i - 1].block || row.hard_break) {
+        let mut content = pdf::Selection::default();
+        for index in first..=last {
+            let block = self.blocks.get(index)?;
+            let start = if index == first { first_range.start } else { 0 };
+            let stop = if index == last {
+                last_range.end
+            } else {
+                block.text.len()
+            };
+            if index > first {
                 content.text.push('\n');
             }
-            content.text.push_str(row.text.get(a..b)?);
-            let left = f32::from(row.line.x_for_index(a)) / self.page.w;
-            let right = f32::from(row.line.x_for_index(b)) / self.page.w;
-            content.rects.push(
-                Rect {
-                    x: row.rect.x + left,
-                    w: right - left,
-                    ..row.rect
-                }
-                .clip(),
-            );
+            content.text.push_str(block.text.get(start..stop)?);
+            content
+                .rects
+                .extend(block.layout.span_rects(&block.text, start..stop));
         }
         Some(SelectedText {
             page: self.page.no as usize,
@@ -130,7 +134,45 @@ impl TextDrag {
             linked_rects: Vec::new(),
         })
     }
+
+    fn word_hit(&self, hit: &FlowHit) -> FlowHit {
+        let Some(block) = self.blocks.get(hit.block) else {
+            return hit.clone();
+        };
+        let Some(ch) = block.text[hit.range.clone()].chars().next() else {
+            return hit.clone();
+        };
+        if !ch.is_ascii_alphanumeric() {
+            return hit.clone();
+        }
+        let mut start = hit.range.start;
+        let mut end = hit.range.end;
+        while start > 0 {
+            let Some((prev, ch)) = block.text[..start].char_indices().next_back() else {
+                break;
+            };
+            if !ch.is_ascii_alphanumeric() {
+                break;
+            }
+            start = prev;
+        }
+        while end < block.text.len() {
+            let Some(ch) = block.text[end..].chars().next() else {
+                break;
+            };
+            if !ch.is_ascii_alphanumeric() {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        FlowHit {
+            block: hit.block,
+            overlay: hit.overlay,
+            range: start..end,
+        }
+    }
 }
+
 impl Desktop {
     pub(super) fn move_translation(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(drag) = &self.gesture.translation else {
@@ -144,7 +186,7 @@ impl Desktop {
         }
         if let Some(r) = &mut self.reader
             && let Some(hit) = drag.hit(pos, false)
-            && let Some(selection) = drag.selected(hit)
+            && let Some(selection) = drag.selected(&hit)
         {
             self.gesture.dragged = true;
             r.selection = Some(selection);
@@ -152,100 +194,76 @@ impl Desktop {
             cx.notify();
         }
     }
+
     pub(super) fn finish_translation(&mut self, e: &MouseUpEvent, cx: &mut Context<Self>) {
         self.move_translation(e.position, cx);
-        let Some(mut drag) = self.gesture.translation.take() else {
+        let Some(drag) = self.gesture.translation.take() else {
             return;
         };
         let Some(r) = &mut self.reader else { return };
         if !self.gesture.dragged {
-            let (i, offset) = drag.anchor;
-            let row = &drag.rows[i];
+            let hit = drag.anchor.clone();
             let no = drag.page.no;
             if e.click_count >= 3 {
-                if let Some(block) = r.overlays.page(no).get(row.block) {
-                    let b = &block.source;
+                if let Some(block) = r.overlays.page(no).get(hit.overlay) {
+                    let source = &block.source;
                     self.assistant.translated =
-                        Some((r.item.id, no as usize, b.zh.clone(), b.en.clone()));
-                    r.selection = Some(SelectedText::single(no, true, b.rect, b.zh.clone()));
+                        Some((r.item.id, no as usize, source.zh.clone(), source.en.clone()));
+                    r.selection = Some(SelectedText::single(
+                        no,
+                        true,
+                        source.rect,
+                        source.zh.clone(),
+                    ));
                 }
             } else if e.click_count == 2 {
-                let mut stop = offset;
-                if row
-                    .text
-                    .as_bytes()
-                    .get(offset)
-                    .is_some_and(u8::is_ascii_alphanumeric)
-                {
-                    while drag.anchor.1 > 0
-                        && row.text.as_bytes()[drag.anchor.1 - 1].is_ascii_alphanumeric()
-                    {
-                        drag.anchor.1 -= 1;
-                    }
-                    while row
-                        .text
-                        .as_bytes()
-                        .get(stop + 1)
-                        .is_some_and(u8::is_ascii_alphanumeric)
-                    {
-                        stop += 1;
-                    }
-                }
-                r.selection = drag.selected((i, stop));
-            } else if let Some(block) = r.overlays.page(no).get(row.block) {
-                let b = &block.source;
-                let byte_offset = (row.zh_start + offset).min(b.zh.len());
+                r.selection = drag.selected(&drag.word_hit(&hit));
+            } else if let Some(block) = r.overlays.page(no).get(hit.overlay) {
+                let source = &block.source;
                 if let Some(sent_range) =
-                    translate::align::sentence_at_zh_offset(&b.zh, byte_offset)
+                    translate::align::sentence_at_zh_offset(&source.zh, hit.range.start)
                 {
-                    let sent_zh = b.zh[sent_range.clone()].to_owned();
+                    let sent_zh = source.zh[sent_range.clone()].to_owned();
                     let same_sent = r.selection.as_ref().is_some_and(|s| {
                         s.page == no as usize && s.translated && s.content.text == sent_zh
                     });
                     if same_sent && !self.gesture.append {
                         r.selection = None;
                     } else {
+                        let rects = block.layout.span_rects(&source.zh, sent_range.clone());
                         let page_geom = r.doc.pages.get(no.saturating_sub(1) as usize);
-                        let rects = page_geom
-                            .map(|p| {
-                                b.span_rects(
-                                    p.width,
-                                    p.height,
-                                    block.size,
-                                    block.lines.as_ref(),
-                                    sent_range.clone(),
-                                )
-                            })
-                            .filter(|v| !v.is_empty())
-                            .unwrap_or_else(|| vec![row.rect]);
                         let en_sent = page_geom
                             .map(|p| {
-                                let (canon, _) = p.block_word_spans(b.rect);
+                                let (canon, _) = p.block_word_spans(source.rect);
                                 if canon.is_empty() {
-                                    b.en.clone()
+                                    source.en.clone()
                                 } else {
                                     canon
                                 }
                             })
-                            .unwrap_or_else(|| b.en.clone());
+                            .unwrap_or_else(|| source.en.clone());
                         let glossary = self.db.glossary().ok();
                         let matched_en = translate::align::align_span(
                             &en_sent,
-                            &b.zh,
+                            &source.zh,
                             false,
                             sent_range,
                             glossary.as_deref(),
                             None,
                         )
                         .map(|a| en_sent[a.range].to_owned())
-                        .unwrap_or_else(|| b.en.clone());
+                        .unwrap_or_else(|| source.en.clone());
                         self.assistant.translated =
                             Some((r.item.id, no as usize, sent_zh.clone(), matched_en));
                         r.selection = Some(SelectedText {
                             page: no as usize,
                             translated: true,
                             content: pdf::Selection {
-                                rects,
+                                rects: if rects.is_empty() {
+                                    vec![source.rect]
+                                } else {
+                                    rects
+                                },
                                 text: sent_zh,
                             },
                             linked_rects: Vec::new(),

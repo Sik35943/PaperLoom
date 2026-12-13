@@ -169,16 +169,14 @@ impl Database {
             }
         }
         // Ensure any model assigned to this provider is also recorded in enabled_models.
-        for assign in &assignments {
-            if let Some((pid_opt, mid)) = assign {
-                let mid = mid.trim();
-                if !mid.is_empty()
-                    && (pid_opt.is_none() || *pid_opt == input.id)
-                    && !models.iter().any(|v| model_id(v) == Some(mid))
-                {
-                    let (vis, nt) = options(&models, mid);
-                    models.push(json!({"id": mid, "vision": vis, "disable_temp": nt}));
-                }
+        for (pid_opt, mid) in assignments.iter().flatten() {
+            let mid = mid.trim();
+            if !mid.is_empty()
+                && (pid_opt.is_none() || *pid_opt == input.id)
+                && !models.iter().any(|v| model_id(v) == Some(mid))
+            {
+                let (vis, nt) = options(&models, mid);
+                models.push(json!({"id": mid, "vision": vis, "disable_temp": nt}));
             }
         }
         input.enabled_models = json!(models).to_string();

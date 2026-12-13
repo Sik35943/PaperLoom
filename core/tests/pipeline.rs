@@ -123,11 +123,27 @@ async fn native_ingest_translate_and_export() -> Result<(), String> {
             let user = msg[1]["content"].as_str().unwrap();
             assert!(!user.contains("References"));
             let batch: Value = serde_json::from_str(user).unwrap();
+            let sources = batch
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|value| value.as_str().unwrap())
+                .collect::<Vec<_>>();
+            if attempt < 2 {
+                assert!(sources.contains(&"We use {v0} for energy."));
+                assert!(sources.contains(&"When {v0} and {v1} the result follows."));
+                assert!(!sources.iter().any(|text| text.contains("Figure 1")));
+                assert!(!sources
+                    .iter()
+                    .any(|text| text.contains("across two methods")));
+            }
+            if attempt == 1 {
+                assert_eq!(batch["2"], json!("We use {v0} for energy."));
+                assert_eq!(batch["3"], json!("When {v0} and {v1} the result follows."));
+            }
             if attempt == 2 {
-                assert_eq!(
-                    batch,
-                    json!({"0":"When", "1":"and", "2":"the result follows."})
-                );
+                assert_eq!(batch, json!({"0":"We use {v0} for energy."}));
+                assert!(msg[0]["content"].as_str().unwrap().contains("未通过检查"));
             }
             let translated: Value = batch
                 .as_object()
@@ -135,6 +151,7 @@ async fn native_ingest_translate_and_export() -> Result<(), String> {
                 .iter()
                 .map(|(k, text)| {
                     let result = match text.as_str().unwrap() {
+                        "We use {v0} for energy." if attempt == 1 => "采用 99 表示能量。",
                         "We use {v0} for energy." => "采用 {v0} 表示能量。",
                         "When {v0} and {v1} the result follows." => "当 {v1} 且 {v0} 时可得。",
                         "When" => "当",
@@ -189,10 +206,34 @@ async fn native_ingest_translate_and_export() -> Result<(), String> {
     assert!(blocks.iter().all(|b| b.page == 1 && !b.zh.contains("{v")));
     let formula = page.blocks.iter().find(|b| b.text == "E = mc^2").unwrap();
     assert!(formula.protected);
-    let before = blocks.iter().find(|b| b.zh == "采用").unwrap();
-    let after = blocks.iter().find(|b| b.zh == "表示能量。").unwrap();
-    assert!(before.rect.right() <= formula.bbox.x && after.rect.x >= formula.bbox.right());
-    assert!(blocks.iter().any(|b| b.zh == "时可得。"));
+    let energy = blocks.iter().find(|b| b.en.starts_with("We use")).unwrap();
+    assert!(energy.zh.starts_with("采用 ") && energy.zh.ends_with(" 表示能量。"));
+    let math = energy.flow.as_ref().unwrap().math.as_slice();
+    assert_eq!(math.len(), 1);
+    assert_eq!(&energy.zh[math[0].range.clone()], "E = mc^2");
+    let energy_layout = energy.typeset(page.width, page.height);
+    assert!(!energy_layout.overflow);
+    assert!(energy_layout.runs.iter().any(|run| run.source.is_some()));
+    assert!(blocks
+        .iter()
+        .any(|b| b.zh.contains("当 ") && b.zh.contains("时可得。")));
+    let reordered = blocks
+        .iter()
+        .find(|b| b.zh.contains("当 ") && b.zh.contains("时可得。"))
+        .unwrap();
+    let formulas = &reordered.flow.as_ref().unwrap().math;
+    assert_eq!(formulas.len(), 2);
+    assert!(reordered.zh[formulas[0].range.clone()].contains('7'));
+    assert!(reordered.zh[formulas[1].range.clone()].contains('4'));
+    assert!(
+        reordered
+            .typeset(page.width, page.height)
+            .runs
+            .iter()
+            .filter(|run| run.source.is_some())
+            .count()
+            == 2
+    );
     let dest = dir.join("export.pdf");
     exporter::synthesize_translated_pdf(&file, &blocks, &dest)?;
     let exported = pdf::load(&dest)?;

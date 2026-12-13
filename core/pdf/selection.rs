@@ -59,15 +59,11 @@ impl Line {
 // Locate a persistent gutter, letting titles or wide figures split the page
 // into independent bands. Restrict recursion to three cuts per side to avoid
 // unbounded work on dense tables. No cut is made for a single isolated gap.
-fn order_columns(lines: &[Line], order: &mut [usize], depth: u8) {
+pub(crate) fn order_columns(lines: &[Rect], order: &mut [usize], depth: u8) {
     if order.len() < 4 || depth == 0 {
         return;
     }
-    let bounds = order
-        .iter()
-        .map(|&i| lines[i].bbox)
-        .reduce(Rect::union)
-        .unwrap();
+    let bounds = order.iter().map(|&i| lines[i]).reduce(Rect::union).unwrap();
     if bounds.w < 0.23 {
         return;
     }
@@ -77,7 +73,7 @@ fn order_columns(lines: &[Line], order: &mut [usize], depth: u8) {
         let x = bounds.x + bounds.w * n as f32 / 50.;
         let (mut left, mut right) = (0, 0);
         for &i in order.iter() {
-            let b = lines[i].bbox;
+            let b = lines[i];
             if b.right() <= x - 0.006 {
                 left += 1;
             }
@@ -94,13 +90,13 @@ fn order_columns(lines: &[Line], order: &mut [usize], depth: u8) {
     }
     let Some(x) = best else { return };
     for band in order.split_mut(|&i| {
-        let b = lines[i].bbox;
+        let b = lines[i];
         b.x < x + 0.006 && b.right() > x - 0.006
     }) {
         if band.len() < 2 {
             continue;
         }
-        let on_right = |i: usize| lines[i].bbox.x >= x;
+        let on_right = |i: usize| lines[i].x >= x;
         let split = band.iter().filter(|&&i| !on_right(i)).count();
         if split == 0 || split == band.len() {
             continue;
@@ -160,7 +156,11 @@ impl Page {
             start = end;
         }
         let mut order = (0..lines.len()).collect::<Vec<_>>();
-        order_columns(&lines, &mut order, 3);
+        order_columns(
+            &lines.iter().map(|l| l.bbox).collect::<Vec<_>>(),
+            &mut order,
+            3,
+        );
         for (rank, &ix) in order.iter().enumerate() {
             lines[ix].rank = rank;
         }

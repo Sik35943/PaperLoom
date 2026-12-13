@@ -133,8 +133,8 @@ mod platform {
                     }
                 }
                 // Ensure opaque alpha for PDF BGRA pages if Windows outputs alpha=0 on 32-bit BI_RGB
-                if comp == 0 && out.chunks_exact(4).take(16).all(|p| p[3] == 0) {
-                    for p in out.chunks_exact_mut(4) {
+                if comp == 0 && out.as_chunks::<4>().0.iter().take(16).all(|p| p[3] == 0) {
+                    for p in out.as_chunks_mut::<4>().0 {
                         p[3] = 255;
                     }
                 }
