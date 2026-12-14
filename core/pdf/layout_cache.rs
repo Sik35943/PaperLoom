@@ -4,9 +4,9 @@ use super::{Block, Page, Paper, Rect, TocItem, Word};
 use crate::db::Database;
 use crate::util::{zstd_compress, zstd_decompress};
 
-// Older snapshots contain only merged paragraphs. Reparse the immutable
-// original once so opening from cache produces the same formulas as import.
-const MAGIC: [u8; 4] = *b"PLL5";
+// Older snapshots contain only merged paragraphs or stale figure crops. Reparse the
+// immutable original once so opening from cache produces the latest layout and figures.
+const MAGIC: [u8; 4] = *b"PLL6";
 
 #[inline]
 fn q16(v: f32) -> u16 {

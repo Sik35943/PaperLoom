@@ -6,9 +6,12 @@ mod figure_window;
 mod graph;
 mod input;
 mod markdown;
+mod math_render;
 mod notes;
 mod panels;
 mod reader;
+mod scrollbar;
+mod selectable_text;
 mod selection;
 mod settings;
 mod theme;
@@ -199,6 +202,16 @@ struct Desktop {
     settings: HashMap<String, String>,
     folder: Option<i64>,
     folders: Vec<paperloom_core::db::Folder>,
+    pub(crate) scale_factor: f32,
+    pub(crate) notes_scroll: ScrollHandle,
+    pub(crate) toc_scroll: ScrollHandle,
+    pub(crate) annos_scroll: ScrollHandle,
+    pub(crate) lib_filters_scroll: ScrollHandle,
+    pub(crate) papers_scroll: UniformListScrollHandle,
+    pub(crate) sel_live_scroll: ScrollHandle,
+    pub(crate) sel_trans_scroll: ScrollHandle,
+    pub(crate) append_dock_scroll: ScrollHandle,
+    pub(crate) ro_selection: selectable_text::SelectionController,
 }
 impl Desktop {
     fn new(
@@ -320,6 +333,16 @@ impl Desktop {
             search_timer: None,
             folder: None,
             folders: vec![],
+            scale_factor: window.scale_factor(),
+            notes_scroll: ScrollHandle::new(),
+            toc_scroll: ScrollHandle::new(),
+            annos_scroll: ScrollHandle::new(),
+            lib_filters_scroll: ScrollHandle::new(),
+            papers_scroll: UniformListScrollHandle::new(),
+            sel_live_scroll: ScrollHandle::new(),
+            sel_trans_scroll: ScrollHandle::new(),
+            append_dock_scroll: ScrollHandle::new(),
+            ro_selection: selectable_text::SelectionController::new(),
         };
         this.select_model("");
         cx.observe(&this.forms.model_search, |this, _, cx| {
@@ -1038,7 +1061,11 @@ impl Desktop {
                         .child("打开文献后查看目录"),
                 );
             }
-            return panel.child(toc_list);
+            return panel.child(
+                scrollbar::vscroll_box("left-toc-scroll", &self.toc_scroll, dark, false, toc_list)
+                    .flex_1()
+                    .min_h_0(),
+            );
         }
 
         if self.left_tab == 2 {
@@ -1249,7 +1276,11 @@ impl Desktop {
                         .child("打开文献后查看批注"),
                 );
             }
-            return panel.child(alist);
+            return panel.child(
+                scrollbar::vscroll_box("left-annos-scroll", &self.annos_scroll, dark, false, alist)
+                    .flex_1()
+                    .min_h_0(),
+            );
         }
 
         // TAB 0: Library (Import bar + Filter section + Virtualized bordered Paper Cards)
@@ -1740,6 +1771,186 @@ impl Desktop {
                 .child(empty_card)
                 .into_any_element()
         } else {
+            let papers_list = uniform_list(
+                "papers",
+                self.total,
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    let dark = this.dark;
+                    let pal = Palette::of(dark);
+                    if range.start < this.start || range.end > this.start + this.papers.len() {
+                        this.fetch_rows(range.start.saturating_sub(12));
+                    }
+                    range
+                        .filter_map(|i| {
+                            this.papers.get(i.saturating_sub(this.start)).cloned().map(|p| {
+                                let id = p.id;
+                                let is_active = Some(id) == selected;
+                                let authors = serde_json::from_str::<Vec<String>>(&p.authors)
+                                    .unwrap_or_default();
+                                let author_line = {
+                                    let head = authors
+                                        .iter()
+                                        .take(2)
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    let mut parts = Vec::new();
+                                    if !head.is_empty() {
+                                        parts.push(if authors.len() > 2 {
+                                            format!("{head} et al.")
+                                        } else {
+                                            head
+                                        });
+                                    }
+                                    if let Some(y) = p.year {
+                                        parts.push(y.to_string());
+                                    }
+                                    if !p.journal.is_empty() {
+                                        parts.push(p.journal.clone());
+                                    }
+                                    parts.join(" · ")
+                                };
+                                let status_tag = match p.read_status.as_str() {
+                                    "done" => "已读",
+                                    "reading" => "在读",
+                                    _ => "未读",
+                                };
+                                let mut badges =
+                                    div().flex().items_center().gap_1().overflow_hidden();
+                                if p.is_pinned {
+                                    badges = badges.child(chip(
+                                        "★",
+                                        if dark { 0x451a03 } else { 0xfef3c7 },
+                                        if dark { 0xfcd34d } else { 0xb45309 },
+                                    ));
+                                }
+                                if let Some(&pct) = this.trans_pct.get(&id) {
+                                    badges = badges.child(chip(
+                                        format!("翻译 {pct}%"),
+                                        pal.accent_soft,
+                                        pal.accent_text,
+                                    ));
+                                } else if p.trans_status == "done" {
+                                    badges = badges.child(chip(
+                                        "已译",
+                                        pal.accent_soft,
+                                        pal.accent_text,
+                                    ));
+                                }
+                                badges = badges
+                                    .child(chip(status_tag, pal.subtle, pal.muted))
+                                    .when(p.page_count > 0, |d| {
+                                        d.child(chip(
+                                            format!("{}/{}页", p.last_page.max(1), p.page_count),
+                                            pal.subtle,
+                                            pal.muted,
+                                        ))
+                                    });
+                                for &tid in p.tag_ids.iter().take(2) {
+                                    if let Some(tag) = this.tags.iter().find(|t| t.id == tid) {
+                                        badges = badges.child(chip(
+                                            format!("#{}", tag.name),
+                                            pal.subtle,
+                                            pal.muted,
+                                        ));
+                                    }
+                                }
+
+                                let pcard = div()
+                                    .id(("paper", id as usize))
+                                    .size_full()
+                                    .rounded_lg()
+                                    .p_2()
+                                    .border_1()
+                                    .border_color(rgb(if is_active {
+                                        pal.accent
+                                    } else {
+                                        pal.border
+                                    }))
+                                    .bg(rgb(if is_active {
+                                        pal.accent_soft
+                                    } else {
+                                        pal.surface
+                                    }))
+                                    .cursor_pointer()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_between()
+                                    .hover(move |d| d.border_color(rgb(pal.accent)))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_start()
+                                            .justify_between()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h(px(34.))
+                                                    .overflow_hidden()
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .line_height(px(17.))
+                                                    .text_color(rgb(pal.text))
+                                                    .child(p.title.clone()),
+                                            )
+                                            .child(ubtn_id(
+                                                cx,
+                                                dark,
+                                                ("pmore", id as usize),
+                                                Btn::Ghost,
+                                                "⋯",
+                                                move |this, e, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.show_trans_menu = false;
+                                                    this.paper_menu = if this
+                                                        .paper_menu
+                                                        .is_some_and(|(cur, _)| cur == id)
+                                                    {
+                                                        None
+                                                    } else {
+                                                        Some((id, e.position()))
+                                                    };
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    )
+                                    .when(!author_line.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(pal.muted))
+                                                .truncate()
+                                                .child(author_line),
+                                        )
+                                    })
+                                    .child(badges);
+                                let pcard = theme::dmousedown(
+                                    pcard,
+                                    MouseButton::Right,
+                                    cx,
+                                    move |this, e, _, cx| {
+                                        this.show_trans_menu = false;
+                                        this.paper_menu = Some((id, e.position));
+                                        cx.notify();
+                                    },
+                                );
+                                let pcard = dclick(pcard, cx, move |this, _, _, cx| {
+                                    this.paper_menu = None;
+                                    this.open(p.clone(), cx)
+                                });
+                                div()
+                                    .id(("paper-wrap", id as usize))
+                                    .h(px(102.))
+                                    .pb_1p5()
+                                    .child(pcard)
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            );
             div()
                 .flex_1()
                 .min_h_0()
@@ -1747,199 +1958,12 @@ impl Desktop {
                 .flex()
                 .flex_col()
                 .child(
-                    uniform_list(
-                        "papers",
-                        self.total,
-                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                            let dark = this.dark;
-                            let pal = Palette::of(dark);
-                            if range.start < this.start
-                                || range.end > this.start + this.papers.len()
-                            {
-                                this.fetch_rows(range.start.saturating_sub(12));
-                            }
-                            range
-                                .filter_map(|i| {
-                                    this.papers.get(i.saturating_sub(this.start)).cloned().map(
-                                        |p| {
-                                            let id = p.id;
-                                            let is_active = Some(id) == selected;
-                                            let authors =
-                                                serde_json::from_str::<Vec<String>>(&p.authors)
-                                                    .unwrap_or_default();
-                                            let author_line = {
-                                                let head = authors
-                                                    .iter()
-                                                    .take(2)
-                                                    .cloned()
-                                                    .collect::<Vec<_>>()
-                                                    .join(", ");
-                                                let mut parts = Vec::new();
-                                                if !head.is_empty() {
-                                                    parts.push(if authors.len() > 2 {
-                                                        format!("{head} et al.")
-                                                    } else {
-                                                        head
-                                                    });
-                                                }
-                                                if let Some(y) = p.year {
-                                                    parts.push(y.to_string());
-                                                }
-                                                if !p.journal.is_empty() {
-                                                    parts.push(p.journal.clone());
-                                                }
-                                                parts.join(" · ")
-                                            };
-                                            let status_tag = match p.read_status.as_str() {
-                                                "done" => "已读",
-                                                "reading" => "在读",
-                                                _ => "未读",
-                                            };
-                                            let mut badges = div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .overflow_hidden();
-                                            if p.is_pinned {
-                                                badges = badges.child(chip(
-                                                    "★",
-                                                    if dark { 0x451a03 } else { 0xfef3c7 },
-                                                    if dark { 0xfcd34d } else { 0xb45309 },
-                                                ));
-                                            }
-                                            if let Some(&pct) = this.trans_pct.get(&id) {
-                                                badges = badges.child(chip(
-                                                    format!("翻译 {pct}%"),
-                                                    pal.accent_soft,
-                                                    pal.accent_text,
-                                                ));
-                                            } else if p.trans_status == "done" {
-                                                badges = badges.child(chip(
-                                                    "已译",
-                                                    pal.accent_soft,
-                                                    pal.accent_text,
-                                                ));
-                                            }
-                                            badges = badges
-                                                .child(chip(status_tag, pal.subtle, pal.muted))
-                                                .when(p.page_count > 0, |d| {
-                                                    d.child(chip(
-                                                        format!(
-                                                            "{}/{}页",
-                                                            p.last_page.max(1),
-                                                            p.page_count
-                                                        ),
-                                                        pal.subtle,
-                                                        pal.muted,
-                                                    ))
-                                                });
-                                            for &tid in p.tag_ids.iter().take(2) {
-                                                if let Some(tag) =
-                                                    this.tags.iter().find(|t| t.id == tid)
-                                                {
-                                                    badges = badges.child(chip(
-                                                        format!("#{}", tag.name),
-                                                        pal.subtle,
-                                                        pal.muted,
-                                                    ));
-                                                }
-                                            }
-
-                                            let pcard = div()
-                                                .id(("paper", id as usize))
-                                                .size_full()
-                                                .rounded_lg()
-                                                .p_2()
-                                                .border_1()
-                                                .border_color(rgb(if is_active {
-                                                    pal.accent
-                                                } else {
-                                                    pal.border
-                                                }))
-                                                .bg(rgb(if is_active {
-                                                    pal.accent_soft
-                                                } else {
-                                                    pal.surface
-                                                }))
-                                                .cursor_pointer()
-                                                .overflow_hidden()
-                                                .flex()
-                                                .flex_col()
-                                                .justify_between()
-                                                .hover(move |d| d.border_color(rgb(pal.accent)))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_start()
-                                                        .justify_between()
-                                                        .gap_1()
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .h(px(34.))
-                                                                .overflow_hidden()
-                                                                .text_size(px(12.))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .line_height(px(17.))
-                                                                .text_color(rgb(pal.text))
-                                                                .child(p.title.clone()),
-                                                        )
-                                                        .child(ubtn_id(
-                                                            cx,
-                                                            dark,
-                                                            ("pmore", id as usize),
-                                                            Btn::Ghost,
-                                                            "⋯",
-                                                            move |this, e, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.show_trans_menu = false;
-                                                                this.paper_menu =
-                                                                    if this.paper_menu.is_some_and(
-                                                                        |(cur, _)| cur == id,
-                                                                    ) {
-                                                                        None
-                                                                    } else {
-                                                                        Some((id, e.position()))
-                                                                    };
-                                                                cx.notify();
-                                                            },
-                                                        )),
-                                                )
-                                                .when(!author_line.is_empty(), |d| {
-                                                    d.child(
-                                                        div()
-                                                            .text_size(px(11.))
-                                                            .text_color(rgb(pal.muted))
-                                                            .truncate()
-                                                            .child(author_line),
-                                                    )
-                                                })
-                                                .child(badges);
-                                            let pcard = theme::dmousedown(
-                                                pcard,
-                                                MouseButton::Right,
-                                                cx,
-                                                move |this, e, _, cx| {
-                                                    this.show_trans_menu = false;
-                                                    this.paper_menu = Some((id, e.position));
-                                                    cx.notify();
-                                                },
-                                            );
-                                            let pcard = dclick(pcard, cx, move |this, _, _, cx| {
-                                                this.paper_menu = None;
-                                                this.open(p.clone(), cx)
-                                            });
-                                            div()
-                                                .id(("paper-wrap", id as usize))
-                                                .h(px(102.))
-                                                .pb_1p5()
-                                                .child(pcard)
-                                        },
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                        }),
+                    scrollbar::uniform_scroll_box(
+                        "papers-scroll",
+                        &self.papers_scroll,
+                        dark,
+                        false,
+                        papers_list,
                     )
                     .flex_1()
                     .min_h_0(),
@@ -1947,11 +1971,21 @@ impl Desktop {
                 .into_any_element()
         };
 
-        panel.child(import_bar).child(filters).child(list_area)
+        panel
+            .child(import_bar)
+            .child(scrollbar::vscroll_box(
+                "lib-filters-scroll",
+                &self.lib_filters_scroll,
+                dark,
+                true,
+                filters,
+            ))
+            .child(list_area)
     }
 }
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.scale_factor = window.scale_factor();
         if self.migrating {
             return div()
                 .size_full()
@@ -2761,6 +2795,16 @@ impl Render for Desktop {
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let k = &event.keystroke;
+                if (k.modifiers.control || k.modifiers.platform)
+                    && k.key == "c"
+                    && (this.focus.is_focused(window) || window.focused(cx).is_none())
+                    && let Some(text) = this.ro_selection.selected_text()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    this.toast("已复制选中文本", cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.modal == Some(Modal::Providers) {
                     this.provider_key(k, window, cx);
                     if this.modal.is_none() { window.focus(&this.focus, cx); }
@@ -2859,6 +2903,7 @@ impl Render for Desktop {
                         this.gesture.append = false;
                         this.cancel_lookup();
                         this.gesture.hand = false;
+                        this.ro_selection.clear();
                         if let Some(r) = &mut this.reader { r.selection = None; }
                     }
                     this.reader_drag = None;

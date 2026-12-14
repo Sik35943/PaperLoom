@@ -104,6 +104,77 @@ impl Database {
             ON CONFLICT(paper_id,fig_id) DO UPDATE SET chat=coalesce(excluded.chat,chat),caption_zh=coalesce(excluded.caption_zh,caption_zh)",params![paper_id,fig_id,chat,caption]).map_err(err)?;
         Ok(())
     }
+
+    pub fn refresh_paper_figures(
+        &self,
+        paper_id: i64,
+        figures_json: &str,
+        id_remaps: &[(String, String)],
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(err)?;
+        let tx = conn.transaction().map_err(err)?;
+        if !id_remaps.is_empty() {
+            let mut staged = Vec::with_capacity(id_remaps.len());
+            for (idx, (old_id, new_id)) in id_remaps.iter().enumerate() {
+                if old_id == new_id {
+                    continue;
+                }
+                let tmp_id = format!("__pl_remap_{idx}__{old_id}");
+                let moved = tx
+                    .execute(
+                        "UPDATE figure_state SET fig_id = ?3 WHERE paper_id = ?1 AND fig_id = ?2",
+                        params![paper_id, old_id, &tmp_id],
+                    )
+                    .map_err(err)?;
+                if moved > 0 {
+                    staged.push((tmp_id, old_id.as_str(), new_id.as_str()));
+                }
+            }
+            for (tmp_id, old_id, new_id) in staged {
+                let exists: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM figure_state WHERE paper_id = ?1 AND fig_id = ?2)",
+                        params![paper_id, new_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(err)?;
+                if !exists {
+                    tx.execute(
+                        "UPDATE figure_state SET fig_id = ?3 WHERE paper_id = ?1 AND fig_id = ?2",
+                        params![paper_id, &tmp_id, new_id],
+                    )
+                    .map_err(err)?;
+                } else {
+                    let old_exists: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM figure_state WHERE paper_id = ?1 AND fig_id = ?2)",
+                            params![paper_id, old_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(err)?;
+                    if !old_exists {
+                        tx.execute(
+                            "UPDATE figure_state SET fig_id = ?3 WHERE paper_id = ?1 AND fig_id = ?2",
+                            params![paper_id, &tmp_id, old_id],
+                        )
+                        .map_err(err)?;
+                    } else {
+                        tx.execute(
+                            "DELETE FROM figure_state WHERE paper_id = ?1 AND fig_id = ?2",
+                            params![paper_id, &tmp_id],
+                        )
+                        .map_err(err)?;
+                    }
+                }
+            }
+        }
+        tx.execute(
+            "UPDATE papers SET figures_json = ?1 WHERE id = ?2",
+            params![figures_json, paper_id],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)
+    }
 }
 pub(super) fn overlay_figures(conn: &Connection, p: &mut PaperDetail) -> Result<(), String> {
     let mut stmt = conn

@@ -1,7 +1,6 @@
 use super::*;
 use paperloom_core::db::{AddCorpusInput, CorpusEntry};
 
-#[derive(Default)]
 pub(super) struct CorpusView {
     query: String,
     kind: Option<String>,
@@ -9,6 +8,23 @@ pub(super) struct CorpusView {
     start: usize,
     rows: Vec<CorpusEntry>,
     detail: Option<CorpusEntry>,
+    detail_scroll: ScrollHandle,
+    rows_scroll: UniformListScrollHandle,
+}
+
+impl Default for CorpusView {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            kind: None,
+            total: 0,
+            start: 0,
+            rows: Vec::new(),
+            detail: None,
+            detail_scroll: ScrollHandle::new(),
+            rows_scroll: UniformListScrollHandle::new(),
+        }
+    }
 }
 
 impl Desktop {
@@ -93,6 +109,9 @@ impl Desktop {
                 if detail { "返回" } else { "展开" },
                 move |this, _, _, cx| {
                     if let Some(list) = &mut this.corpus {
+                        if !detail {
+                            list.detail_scroll.set_offset(point(px(0.), px(0.)));
+                        }
                         list.detail = (!detail).then(|| detail_item.clone());
                         cx.notify();
                     }
@@ -292,13 +311,23 @@ impl Desktop {
                     ),
             );
         if let Some(entry) = &list.detail {
+            let detail_view = div()
+                .id("corpus-detail")
+                .flex_1()
+                .min_h_0()
+                .pr(px(10.))
+                .overflow_y_scroll()
+                .child(Self::corpus_card(dark, entry.clone(), true, cx));
             pane = pane.child(
-                div()
-                    .id("corpus-detail")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(Self::corpus_card(dark, entry.clone(), true, cx)),
+                scrollbar::vscroll_box(
+                    "corpus-detail-scroll",
+                    &list.detail_scroll,
+                    dark,
+                    false,
+                    detail_view,
+                )
+                .flex_1()
+                .min_h_0(),
             );
         } else if list.total == 0 {
             pane = pane.child(
@@ -310,35 +339,44 @@ impl Desktop {
                     .child("暂无匹配的语料条目"),
             );
         } else {
+            let rows_list = uniform_list(
+                "corpus-rows",
+                list.total,
+                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                    let dark = this.dark;
+                    let Some(list) = &mut this.corpus else {
+                        return Vec::new();
+                    };
+                    if range.start < list.start || range.end > list.start + list.rows.len() {
+                        list.start = range.start.saturating_sub(8);
+                        list.rows = this
+                            .db
+                            .corpus_page(
+                                list.kind.as_deref(),
+                                &list.query,
+                                list.start,
+                                48.max(range.len() + 8),
+                            )
+                            .unwrap_or_else(|e| {
+                                this.status = e;
+                                Vec::new()
+                            });
+                    }
+                    range
+                        .filter_map(|i| list.rows.get(i - list.start).cloned())
+                        .map(|item| Self::corpus_card(dark, item, false, cx))
+                        .collect()
+                }),
+            )
+            .flex_1()
+            .min_h_0();
             pane = pane.child(
-                uniform_list(
-                    "corpus-rows",
-                    list.total,
-                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                        let dark = this.dark;
-                        let Some(list) = &mut this.corpus else {
-                            return Vec::new();
-                        };
-                        if range.start < list.start || range.end > list.start + list.rows.len() {
-                            list.start = range.start.saturating_sub(8);
-                            list.rows = this
-                                .db
-                                .corpus_page(
-                                    list.kind.as_deref(),
-                                    &list.query,
-                                    list.start,
-                                    48.max(range.len() + 8),
-                                )
-                                .unwrap_or_else(|e| {
-                                    this.status = e;
-                                    Vec::new()
-                                });
-                        }
-                        range
-                            .filter_map(|i| list.rows.get(i - list.start).cloned())
-                            .map(|item| Self::corpus_card(dark, item, false, cx))
-                            .collect()
-                    }),
+                scrollbar::uniform_scroll_box(
+                    "corpus-rows-scroll",
+                    &list.rows_scroll,
+                    dark,
+                    false,
+                    rows_list,
                 )
                 .flex_1()
                 .min_h_0(),

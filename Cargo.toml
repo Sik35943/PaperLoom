@@ -1,6 +1,6 @@
 [package]
 name = "paperloom-native"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 default-run = "paperloom"
@@ -18,6 +18,12 @@ image = { version = "0.25", default-features = false }
 serde_json = "1"
 async-channel = "2"
 unicode-segmentation = "1"
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
+mitex = "0.2.4"
+typst = "0.15.1"
+typst-layout = "0.15.1"
+typst-render = "0.15.1"
+fontdb = "0.24"
 
 [dev-dependencies]
 gpui_platform = { version = "0.3.0", default-features = false, features = ["test-support"] }

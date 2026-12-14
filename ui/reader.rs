@@ -5,6 +5,12 @@ use paperloom_core::translate::layout::Layout as TextFlowLayout;
 use pdf::renderer::Renderer;
 use selection::SelectedText;
 use std::collections::HashSet;
+use std::rc::Rc;
+
+const SEL_LIVE_GROUP_ID: u64 = 0x5245_4144_0000_0001;
+const SEL_TRANS_GROUP_ID: u64 = 0x5245_4144_0000_0002;
+const APPEND_LIVE_GROUP_ID: u64 = 0x5245_4144_0000_0003;
+const APPEND_RESULT_GROUP_ID: u64 = 0x5245_4144_0000_0004;
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct Tile {
     page: u32,
@@ -97,6 +103,16 @@ impl Reader {
             } else {
                 let parsed = pdf::parser::parse(&file, ocr)?;
                 let _ = parsed.save_layout(&db, id);
+                let parsed_figs: Vec<pdf::Figure> = parsed
+                    .pages
+                    .iter()
+                    .flat_map(|p| p.figures.iter().cloned())
+                    .collect();
+                let detail = db.metadata(id)?.ok_or("文献已删除")?;
+                let existing = pdf::Figure::from_metadata(&detail.figures_json);
+                let outcome = pdf::Figure::merge_refresh(parsed_figs, &existing);
+                let figures_json = serde_json::to_string(&outcome.figures).map_err(err)?;
+                db.refresh_paper_figures(id, &figures_json, &outcome.id_remaps)?;
                 Arc::new(parsed)
             }
         } else {
@@ -566,10 +582,14 @@ impl Desktop {
                     if this.gesture.hand {
                         this.gesture.pan = Some(e.position)
                     } else if !this.gesture.crop && this.gesture.press_pos.is_none() {
+                        let had_ro = this.ro_selection.selected_text().is_some();
+                        this.ro_selection.clear();
                         if let Some(r) = &mut this.reader
                             && r.selection.is_some()
                         {
                             r.selection = None;
+                            cx.notify();
+                        } else if had_ro {
                             cx.notify();
                         }
                     }
@@ -846,6 +866,7 @@ impl Desktop {
                             if this.gesture.hand || this.gesture.crop {
                                 return;
                             }
+                            this.ro_selection.clear();
                             this.cancel_lookup();
                             this.gesture.cancel_drag();
                             let Some(reader) = &mut this.reader else {
@@ -876,6 +897,7 @@ impl Desktop {
                             if this.gesture.crop || this.gesture.hand {
                                 return;
                             }
+                            this.ro_selection.clear();
                             this.cancel_lookup();
                             this.gesture.cancel_drag();
                             let (u, v) = b_down.get().normalized(e.position);
@@ -1692,6 +1714,7 @@ impl Desktop {
                                     "✕",
                                     |this, _, _, cx| {
                                         this.cancel_lookup();
+                                        this.ro_selection.clear();
                                         if let Some(r) = &mut this.reader {
                                             r.selection = None;
                                         }
@@ -1738,13 +1761,32 @@ impl Desktop {
                                 )),
                         )
                         .when_some(live.filter(|part| !part.is_empty()), |d, part| {
+                            let inner = div()
+                                .id("sel-live")
+                                .max_h(px(116.))
+                                .overflow_y_scroll()
+                                .pr_3()
+                                .text_size(px(12.))
+                                .child(markdown::selectable_message(
+                                    "sel-live-md",
+                                    SEL_LIVE_GROUP_ID,
+                                    part,
+                                    dark,
+                                    self.scale_factor,
+                                    self.ro_selection.clone(),
+                                    self.focus.clone(),
+                                    None,
+                                    cx,
+                                ));
                             d.child(
-                                div()
-                                    .id("sel-live")
-                                    .max_h(px(116.))
-                                    .overflow_y_scroll()
-                                    .text_size(px(12.))
-                                    .child(markdown::message(part, dark)),
+                                scrollbar::vscroll_box(
+                                    "sel-live-scroll",
+                                    &self.sel_live_scroll,
+                                    dark,
+                                    true,
+                                    inner,
+                                )
+                                .max_h(px(116.)),
                             )
                         }),
                 );
@@ -1814,19 +1856,39 @@ impl Desktop {
                         },
                     ));
                 }
+                let trans_inner = div()
+                    .id("sel-trans-body")
+                    .max_h(px(134.))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .pr_3()
+                    .text_size(px(12.))
+                    .child(markdown::selectable_message(
+                        "sel-trans-md",
+                        SEL_TRANS_GROUP_ID,
+                        &zh,
+                        dark,
+                        self.scale_factor,
+                        self.ro_selection.clone(),
+                        self.focus.clone(),
+                        None,
+                        cx,
+                    ));
                 popup = popup
                     .child(
-                        div()
-                            .max_h(px(136.))
-                            .id("sel-trans-body")
-                            .overflow_y_scroll()
-                            .p_2()
-                            .rounded_lg()
-                            .bg(rgb(pal.subtle))
-                            .border_1()
-                            .border_color(rgb(pal.border))
-                            .text_size(px(12.))
-                            .child(markdown::message(&zh, dark)),
+                        scrollbar::vscroll_box(
+                            "sel-trans-scroll",
+                            &self.sel_trans_scroll,
+                            dark,
+                            true,
+                            trans_inner,
+                        )
+                        .max_h(px(136.))
+                        .rounded_lg()
+                        .bg(rgb(pal.subtle))
+                        .border_1()
+                        .border_color(rgb(pal.border))
+                        .overflow_hidden(),
                     )
                     .child(res_btns);
             }
@@ -1911,13 +1973,9 @@ impl Desktop {
                 .map(|v| v.3.clone());
             let mut dock = div()
                 .id("append-dock")
-                .h(px(dock_h))
                 .overflow_y_scroll()
-                .flex_none()
                 .p_2p5()
-                .bg(rgb(pal.surface))
-                .border_t_2()
-                .border_color(rgb(0xf59e0b))
+                .pr_3p5()
                 .flex()
                 .flex_col()
                 .gap_1p5()
@@ -2020,29 +2078,57 @@ impl Desktop {
                         )),
                 );
             }
+            let append_view = cx.entity().downgrade();
+            let append_select_start: Option<Rc<dyn Fn(&mut Window, &mut App)>> =
+                Some(Rc::new(move |_, cx| {
+                    let _ = append_view.update(cx, |this, _| {
+                        if let Some(r) = &mut this.reader {
+                            r.selection = None;
+                        }
+                    });
+                }));
             if let Some((_, _, _, partial)) = self
                 .assistant
                 .lookup_stream
                 .as_ref()
                 .filter(|v| v.0 == paper_id && v.2 == merged_preview)
             {
+                let live_body = markdown::selectable_message(
+                    "append-live-md",
+                    APPEND_LIVE_GROUP_ID,
+                    if partial.is_empty() {
+                        "等待模型回复…"
+                    } else {
+                        partial
+                    },
+                    dark,
+                    self.scale_factor,
+                    self.ro_selection.clone(),
+                    self.focus.clone(),
+                    append_select_start,
+                    cx,
+                );
                 dock = dock.child(
                     div()
                         .p_2()
                         .text_size(px(12.))
                         .rounded_lg()
                         .bg(rgb(pal.accent_soft))
-                        .child(markdown::message(
-                            if partial.is_empty() {
-                                "等待模型回复…"
-                            } else {
-                                partial
-                            },
-                            dark,
-                        )),
+                        .child(live_body),
                 );
             } else if let Some(zh) = append_hit {
                 let zh_copy = zh.clone();
+                let result_body = markdown::selectable_message(
+                    "append-result-md",
+                    APPEND_RESULT_GROUP_ID,
+                    &zh,
+                    dark,
+                    self.scale_factor,
+                    self.ro_selection.clone(),
+                    self.focus.clone(),
+                    append_select_start,
+                    cx,
+                );
                 dock = dock.child(
                     div()
                         .p_2()
@@ -2053,7 +2139,7 @@ impl Desktop {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().text_size(px(12.)).child(markdown::message(&zh, dark)))
+                        .child(div().text_size(px(12.)).child(result_body))
                         .child(div().flex().justify_end().child(ubtn_id(
                             cx,
                             dark,
@@ -2067,7 +2153,20 @@ impl Desktop {
                         ))),
                 );
             }
-            container = container.child(dock);
+            container = container.child(
+                scrollbar::vscroll_box(
+                    "append-dock-scroll",
+                    &self.append_dock_scroll,
+                    dark,
+                    true,
+                    dock,
+                )
+                .h(px(dock_h))
+                .flex_none()
+                .bg(rgb(pal.surface))
+                .border_t_2()
+                .border_color(rgb(0xf59e0b)),
+            );
         }
         container.into_any_element()
     }

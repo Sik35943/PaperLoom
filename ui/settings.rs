@@ -7,9 +7,11 @@ use super::*;
 use paperloom_core::db::providers;
 use paperloom_core::db::{ApiProvider, UpdatePaperMetadataInput, UpsertProviderInput};
 use serde_json::{Value, json};
+use std::rc::Rc;
 use theme::{Btn, Palette, chip, field_label, input_box, modal_shell, section_card, ubtn, ubtn_id};
 
 const DEEPSEEK_URL: &str = "https://api.deepseek.com/v1";
+const LOG_GROUP_ID: u64 = 0x4745_4e5f_4c4f_4753;
 
 fn format_label(format: &str) -> &'static str {
     match format {
@@ -101,7 +103,11 @@ pub struct Forms {
     pub(super) model_scroll: ScrollHandle,
     pub(super) form_scroll: ScrollHandle,
     route_picker_scroll: ScrollHandle,
+    provider_list_scroll: ScrollHandle,
+    terms_scroll: UniformListScrollHandle,
     logs_scroll: ScrollHandle,
+    general_scroll: ScrollHandle,
+    meta_scroll: ScrollHandle,
     protocol: String,
     provider: Option<i64>,
     route_targets: [Option<RouteTarget>; 4],
@@ -177,7 +183,11 @@ impl Forms {
             model_scroll: ScrollHandle::new(),
             form_scroll: ScrollHandle::new(),
             route_picker_scroll: ScrollHandle::new(),
+            provider_list_scroll: ScrollHandle::new(),
+            terms_scroll: UniformListScrollHandle::new(),
             logs_scroll: ScrollHandle::new(),
+            general_scroll: ScrollHandle::new(),
+            meta_scroll: ScrollHandle::new(),
             protocol: "openai".into(),
             provider: None,
             route_targets: [None, None, None, None],
@@ -423,6 +433,7 @@ impl Desktop {
             self.forms.meta_pinned = record.is_pinned;
             self.forms.meta_folder = record.folder_id;
             self.forms.meta_tags = record.tag_ids;
+            self.forms.meta_scroll.set_offset(point(px(0.), px(0.)));
             self.modal = Some(Modal::Metadata(id));
             cx.notify();
         }
@@ -798,6 +809,7 @@ impl Desktop {
         let mut list = div()
             .id("route-picker-list")
             .max_h(px(156.))
+            .pr(px(12.))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -948,9 +960,12 @@ impl Desktop {
             .flex_col()
             .gap_1p5()
             .child(head)
-            .child(theme::trap_nested_scroll(
+            .child(scrollbar::vscroll_box(
+                "route-picker-scroll",
+                &self.forms.route_picker_scroll,
+                dark,
+                true,
                 list,
-                self.forms.route_picker_scroll.clone(),
             ))
             .into_any_element()
     }
@@ -1318,7 +1333,17 @@ impl Desktop {
                 },
             ));
         }
-        sidebar = sidebar.child(plist);
+        sidebar = sidebar.child(
+            scrollbar::vscroll_box(
+                "provider-list-scroll",
+                &f.provider_list_scroll,
+                dark,
+                false,
+                plist,
+            )
+            .flex_1()
+            .min_h_0(),
+        );
 
         let mut proto_bar = div()
             .flex()
@@ -1601,6 +1626,7 @@ impl Desktop {
                 .max_h(px(164.))
                 .overflow_y_scroll()
                 .p_1()
+                .pr(px(12.))
                 .flex()
                 .flex_col()
                 .gap_1();
@@ -1618,7 +1644,7 @@ impl Desktop {
                 let m = (*model).clone();
                 let m_del = (*model).clone();
                 let active = selected == m;
-                let saved = f.enabled.iter().any(|v| providers::model_id(v) == Some(&m));
+                let saved = f.enabled.iter().any(|v| providers::model_id(v) == Some(m.as_str()));
                 let (vis, nt) = providers::options(&f.enabled, &m);
                 let mut row = div()
                     .id(("mrow", mi))
@@ -1681,47 +1707,24 @@ impl Desktop {
                 row = row.child(tags);
                 mlist = mlist.child(row);
             }
-            let max_y = f32::from(f.model_scroll.max_offset().y);
-            let mut mbox = div()
+            let mbox = div()
                 .rounded_lg()
                 .border_1()
                 .border_color(rgb(pal.border))
                 .bg(rgb(pal.surface))
                 .flex()
                 .overflow_hidden()
-                .child(theme::trap_nested_scroll(mlist, f.model_scroll.clone()));
-            if max_y > 0.5 || filtered.len() > 5 {
-                let view_h = f32::from(f.model_scroll.bounds().size.height).clamp(120., 164.);
-                let track_h = (view_h - 8.).max(40.);
-                let eff_max = max_y.max((filtered.len().saturating_sub(5) as f32) * 30.);
-                let thumb_h = ((view_h / (view_h + eff_max)) * track_h).clamp(24., track_h);
-                let progress = if max_y > 0.5 {
-                    (-f32::from(f.model_scroll.offset().y) / max_y).clamp(0., 1.)
-                } else {
-                    0.
-                };
-                let thumb_top = progress * (track_h - thumb_h);
-                mbox = mbox.child(
-                    div()
-                        .w(px(6.))
-                        .flex_none()
-                        .my_1()
-                        .mr_0p5()
-                        .rounded_full()
-                        .bg(rgb(pal.subtle))
-                        .relative()
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(1.))
-                                .w(px(4.))
-                                .top(px(thumb_top))
-                                .h(px(thumb_h))
-                                .rounded_full()
-                                .bg(rgb(pal.border_strong)),
-                        ),
+                .child(
+                    scrollbar::vscroll_box(
+                        "modal-models-scroll",
+                        &f.model_scroll,
+                        dark,
+                        true,
+                        mlist,
+                    )
+                    .flex_1()
+                    .min_w_0(),
                 );
-            }
             sec2 = sec2.child(input_box(dark, &f.model_search)).child(mbox);
         }
 
@@ -1941,7 +1944,6 @@ impl Desktop {
             .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
-            .track_scroll(&f.form_scroll)
             .p_4()
             .flex()
             .flex_col()
@@ -1955,7 +1957,18 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .child(sidebar)
-            .child(right)
+            .child(
+                scrollbar::vscroll_box(
+                    "providers-form-scroll-box",
+                    &f.form_scroll,
+                    dark,
+                    false,
+                    right,
+                )
+                .flex_1()
+                .min_w_0()
+                .min_h_0(),
+            )
             .into_any_element()
     }
 
@@ -2301,7 +2314,16 @@ impl Desktop {
                     })
                     .into_any_element()
             } else {
-                list.into_any_element()
+                scrollbar::uniform_scroll_box(
+                    "terms-modal-list-scroll",
+                    &self.forms.terms_scroll,
+                    dark,
+                    false,
+                    list,
+                )
+                .flex_1()
+                .min_h_0()
+                .into_any_element()
             })
             .into_any_element();
 
@@ -2653,35 +2675,78 @@ impl Desktop {
                 } else {
                     self.logs.iter().cloned().collect::<Vec<_>>().join("\n")
                 };
-                d.child(theme::trap_nested_scroll(
+                let weak = cx.weak_entity();
+                let on_select_start: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if let Some(r) = &mut this.reader {
+                            r.selection = None;
+                            cx.notify();
+                        }
+                    });
+                });
+                let logs_sel = selectable_text::selectable_group(
+                    "gen-logs-sel",
+                    LOG_GROUP_ID,
+                    self.ro_selection.clone(),
+                    self.focus.clone(),
+                    Some(on_select_start),
                     div()
-                        .id("gen-logs-box")
-                        .max_h(px(160.))
-                        .overflow_y_scroll()
+                        .w_full()
                         .p_2p5()
-                        .rounded_lg()
-                        .bg(rgb(0x0f172a))
-                        .text_color(rgb(0xcbd5e1))
-                        .text_size(px(11.))
-                        .child(body),
-                    self.forms.logs_scroll.clone(),
-                ))
+                        .pr(px(14.))
+                        .child(selectable_text::SelectableText::new(
+                            LOG_GROUP_ID,
+                            0,
+                            StyledText::new(body),
+                            "",
+                            self.ro_selection.clone(),
+                            true,
+                        ))
+                        .into_any_element(),
+                );
+                let logs_box = div()
+                    .id("gen-logs-box")
+                    .max_h(px(160.))
+                    .overflow_y_scroll()
+                    .bg(rgb(0x0f172a))
+                    .text_color(rgb(0xcbd5e1))
+                    .text_size(px(11.))
+                    .child(logs_sel);
+                d.child(
+                    scrollbar::vscroll_box(
+                        "gen-logs-scroll",
+                        &self.forms.logs_scroll,
+                        dark,
+                        true,
+                        logs_box,
+                    )
+                    .rounded_lg()
+                    .overflow_hidden(),
+                )
             });
 
-        let body = div()
-            .id("general-modal-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_5()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(sec1)
-            .child(sec2)
-            .child(sec3)
-            .child(sec4)
-            .into_any_element();
+        let body = scrollbar::vscroll_box(
+            "general-modal-scroll-box",
+            &self.forms.general_scroll,
+            dark,
+            false,
+            div()
+                .id("general-modal-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_5()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(sec1)
+                .child(sec2)
+                .child(sec3)
+                .child(sec4),
+        )
+        .flex_1()
+        .min_h_0()
+        .into_any_element();
 
         modal_shell(
             dark,
@@ -2911,76 +2976,84 @@ impl Desktop {
         })
         .into_any_element();
 
-        let body = div()
-            .id("meta-modal-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_5()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(statuses)
-            .child(field_label(dark, LABELS[0], &self.forms.fields[0]))
-            .child(field_label(dark, LABELS[1], &self.forms.fields[1]))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(div().flex_1().child(field_label(
-                        dark,
-                        LABELS[2],
-                        &self.forms.fields[2],
-                    )))
-                    .child(div().w(px(110.)).child(field_label(
-                        dark,
-                        LABELS[3],
-                        &self.forms.fields[3],
-                    ))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(div().flex_1().child(field_label(
-                        dark,
-                        LABELS[4],
-                        &self.forms.fields[4],
-                    )))
-                    .child(div().flex_1().child(field_label(
-                        dark,
-                        LABELS[5],
-                        &self.forms.fields[5],
-                    ))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(pal.muted))
-                            .child("所属文件夹"),
-                    )
-                    .child(folders),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(pal.muted))
-                            .child("标签"),
-                    )
-                    .child(tags),
-            )
-            .child(field_label(dark, LABELS[6], &self.forms.fields[6]))
-            .into_any_element();
+        let body = scrollbar::vscroll_box(
+            "meta-modal-scroll-box",
+            &self.forms.meta_scroll,
+            dark,
+            false,
+            div()
+                .id("meta-modal-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(statuses)
+                .child(field_label(dark, LABELS[0], &self.forms.fields[0]))
+                .child(field_label(dark, LABELS[1], &self.forms.fields[1]))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(div().flex_1().child(field_label(
+                            dark,
+                            LABELS[2],
+                            &self.forms.fields[2],
+                        )))
+                        .child(div().w(px(110.)).child(field_label(
+                            dark,
+                            LABELS[3],
+                            &self.forms.fields[3],
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(div().flex_1().child(field_label(
+                            dark,
+                            LABELS[4],
+                            &self.forms.fields[4],
+                        )))
+                        .child(div().flex_1().child(field_label(
+                            dark,
+                            LABELS[5],
+                            &self.forms.fields[5],
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(pal.muted))
+                                .child("所属文件夹"),
+                        )
+                        .child(folders),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(pal.muted))
+                                .child("标签"),
+                        )
+                        .child(tags),
+                )
+                .child(field_label(dark, LABELS[6], &self.forms.fields[6])),
+        )
+        .flex_1()
+        .min_h_0()
+        .into_any_element();
 
         let footer = div()
             .w_full()

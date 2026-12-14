@@ -56,6 +56,7 @@ struct State {
     word: f32,
     rise: f32,
     fill_rgb: [u8; 3],
+    clip: Rect,
 }
 
 struct Font {
@@ -384,6 +385,7 @@ impl Scan<'_> {
         let mut tags = Vec::new();
         let mut tagged_math = false;
         let mut artifact = false;
+        let mut pending_clip = false;
         let mut path: Option<Rect> = None;
         let content = Content::decode(data).map_err(|e| format!("第 {no} 页内容流: {e}"))?;
         for op in content.operations {
@@ -405,7 +407,9 @@ impl Scan<'_> {
                     if let Some(state) = stack.pop() {
                         s = state
                     }
+                    pending_clip = false;
                 }
+                "W" | "W*" => pending_clip = true,
                 "cm" => s.ctm = s.ctm.mul(matrix()),
                 "g" => {
                     let g = rgb_u8(n(0));
@@ -483,7 +487,7 @@ impl Scan<'_> {
                     };
                     match stream.dict.get(b"Subtype").and_then(Object::as_name).ok() {
                         Some(b"Image") => {
-                            let rect = s.ctm.rect(0., 0., 1., 1.).clip();
+                            let rect = s.ctm.rect(0., 0., 1., 1.).clip().intersect(s.clip);
                             if rect.w * width > 30. && rect.h * height > 25. {
                                 self.images.push(rect);
                             }
@@ -561,7 +565,12 @@ impl Scan<'_> {
                 }
                 "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
                     if let Some(r) = path.take() {
-                        let clipped = r.clip();
+                        let raw = r.clip();
+                        if pending_clip {
+                            s.clip = s.clip.intersect(raw);
+                            pending_clip = false;
+                        }
+                        let clipped = raw.intersect(s.clip);
                         if matches!(
                             op.operator.as_str(),
                             "f" | "F" | "f*" | "B" | "B*" | "b" | "b*"
@@ -578,12 +587,23 @@ impl Scan<'_> {
                                 self.fills.push((clipped, s.fill_rgb));
                             }
                         }
-                        if clipped.w > 0.06 || clipped.h > 0.025 {
+                        if (clipped.w > 0.0002 || clipped.h > 0.0002)
+                            && !(clipped.w > 0.92 && clipped.h > 0.92)
+                        {
                             self.paths.push(clipped);
                         }
+                    } else {
+                        pending_clip = false;
                     }
                 }
-                "n" => path = None,
+                "n" => {
+                    if let Some(r) = path.take() {
+                        if pending_clip {
+                            s.clip = s.clip.intersect(r.clip());
+                        }
+                    }
+                    pending_clip = false;
+                }
                 _ => {}
             }
         }
@@ -612,6 +632,7 @@ fn parse_page(doc: &Document, no: u32, id: ObjectId) -> Result<(Page, bool), Str
         word: 0.,
         rise: 0.,
         fill_rgb: [255, 255, 255],
+        clip: Rect::FULL,
     };
     let fonts = doc
         .get_page_fonts(id)
@@ -826,7 +847,6 @@ fn caption_prefix_fragment(text: &str) -> bool {
 }
 
 fn figures(p: &Page, images: &[Rect], paths: &[Rect]) -> Vec<Figure> {
-    let mut output = vec![];
     let mut captions = vec![];
     for (index, block) in p.blocks.iter().enumerate() {
         if is_caption(&block.text) {
@@ -839,7 +859,23 @@ fn figures(p: &Page, images: &[Rect], paths: &[Rect]) -> Vec<Figure> {
             }
         }
     }
-    for (caption, cap) in captions {
+
+    // Process tables before figures so claimed table regions act as hard ceilings
+    // preventing lower figures from bleeding upward into preceding tables.
+    let mut order: Vec<usize> = (0..captions.len()).collect();
+    order.sort_by_key(|&idx| {
+        let cap_text = &captions[idx].0;
+        let table = cap_text.to_ascii_lowercase().starts_with("tab") || cap_text.starts_with('表');
+        (!table, idx)
+    });
+
+    let mut slots: Vec<Option<Figure>> = vec![None; captions.len()];
+    let mut claimed: Vec<Rect> = Vec::new();
+
+    for idx in order {
+        let (caption, cap) = &captions[idx];
+        let caption = caption.clone();
+        let cap = *cap;
         let lower = caption.to_ascii_lowercase();
         let table = lower.starts_with("tab") || caption.starts_with('表');
         let distance = |r: Rect| {
@@ -849,12 +885,52 @@ fn figures(p: &Page, images: &[Rect], paths: &[Rect]) -> Vec<Figure> {
                 cap.y - r.bottom()
             }
         };
-        let candidates = |r: Rect| {
-            distance(r) >= -0.015
-                && distance(r) < 0.33
-                && r.right() > cap.x
-                && r.x < cap.right()
+
+        // Compute vertical ceiling (for figures) or floor (for tables) from
+        // other captions and already-claimed tables/figures in the same horizontal band.
+        let horiz_band = |r: Rect| r.right() > cap.x - 0.04 && r.x < cap.right() + 0.04;
+        let ceiling_y: Option<f32> = if table {
+            None
+        } else {
+            let cap_ceil = captions
+                .iter()
+                .enumerate()
+                .filter(|&(j, (_, oc))| j != idx && horiz_band(*oc) && oc.bottom() < cap.y)
+                .map(|(_, (_, oc))| oc.bottom());
+            let claim_ceil = claimed
+                .iter()
+                .filter(|&&cr| horiz_band(cr) && cr.bottom() < cap.y)
+                .map(|cr| cr.bottom());
+            cap_ceil.chain(claim_ceil).reduce(f32::max)
+        };
+        let floor_y: Option<f32> = if !table {
+            None
+        } else {
+            let cap_floor = captions
+                .iter()
+                .enumerate()
+                .filter(|&(j, (_, oc))| j != idx && horiz_band(*oc) && oc.y > cap.bottom())
+                .map(|(_, (_, oc))| oc.y);
+            let claim_floor = claimed
+                .iter()
+                .filter(|&&cr| horiz_band(cr) && cr.y > cap.bottom())
+                .map(|cr| cr.y);
+            cap_floor.chain(claim_floor).reduce(f32::min)
+        };
+
+        let is_candidate = |r: Rect| {
+            let within_vertical_bounds = match (ceiling_y, floor_y) {
+                (Some(cy), _) => r.y > cy + 0.001,
+                (_, Some(fy)) => r.bottom() < fy - 0.001,
+                _ => true,
+            };
+            within_vertical_bounds
+                && distance(r) >= -0.015
+                && distance(r) < 0.42
+                && r.right() > cap.x - 0.04
+                && r.x < cap.right() + 0.04
                 && r.h < 0.92
+                && r.bottom() > 0.03
         };
 
         // Explicit academic three-line table detection (top/header/bottom horizontal rules)
@@ -867,6 +943,7 @@ fn figures(p: &Page, images: &[Rect], paths: &[Rect]) -> Vec<Figure> {
                         && r.w > 0.16
                         && r.y >= cap.bottom() - 0.01
                         && r.y < cap.bottom() + 0.58
+                        && floor_y.is_none_or(|fy| r.bottom() < fy - 0.001)
                         && r.right() > cap.x
                         && r.x < cap.right()
                 })
@@ -897,36 +974,132 @@ fn figures(p: &Page, images: &[Rect], paths: &[Rect]) -> Vec<Figure> {
         };
 
         if bbox.is_none() {
-            let (primary, fallback) = if table {
-                (paths, images)
-            } else {
-                (images, paths)
-            };
-            let mut regions = primary
+            let mut regions: Vec<Rect> = images
                 .iter()
                 .copied()
-                .filter(|&r| candidates(r))
-                .collect::<Vec<_>>();
-            if regions.is_empty() {
-                regions.extend(fallback.iter().copied().filter(|&r| candidates(r)));
-            }
+                .chain(paths.iter().copied())
+                .filter(|&r| is_candidate(r))
+                .collect();
             regions.sort_by(|a, b| distance(*a).total_cmp(&distance(*b)));
             let Some(&first) = regions.first() else {
                 continue;
             };
-            if distance(first) > 0.1 {
+            if distance(first) > 0.12 {
                 continue;
             }
+            let mut used = vec![false; regions.len()];
+            used[0] = true;
             let mut merged = first;
-            for &r in regions.iter().skip(1) {
-                if r.y <= merged.bottom() + 0.045
-                    && r.bottom() + 0.045 >= merged.y
-                    && r.x <= merged.right() + 0.04
-                    && r.right() + 0.04 >= merged.x
-                {
-                    merged = merged.union(r);
+            loop {
+                let mut changed = false;
+                for (i, &r) in regions.iter().enumerate() {
+                    if used[i] {
+                        continue;
+                    }
+                    if r.x <= merged.right() + 0.035
+                        && r.right() + 0.035 >= merged.x
+                        && r.y <= merged.bottom() + 0.045
+                        && r.bottom() + 0.045 >= merged.y
+                    {
+                        merged = merged.union(r);
+                        used[i] = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
                 }
             }
+
+            // Absorb in-figure (or fallback table-cell) text labels via fixed-point merging.
+            let in_any_caption = |b: &Block| {
+                let cx = b.bbox.x + b.bbox.w * 0.5;
+                let cy = b.bbox.y + b.bbox.h * 0.5;
+                is_caption(&b.text)
+                    || caption_prefix_fragment(&b.text)
+                    || captions.iter().any(|(_, cr)| cr.contains(cx, cy))
+            };
+            let labels: Vec<Rect> = p
+                .blocks
+                .iter()
+                .filter(|b| {
+                    if in_any_caption(b) {
+                        return false;
+                    }
+                    if b.bbox.right() <= cap.x - 0.03 || b.bbox.x >= cap.right() + 0.03 {
+                        return false;
+                    }
+                    if !(b.text.chars().count() <= 48 || b.protected || b.size < 9.5) {
+                        return false;
+                    }
+                    if let Some(cy) = ceiling_y {
+                        if b.bbox.y <= cy + 0.001 {
+                            return false;
+                        }
+                    }
+                    if let Some(fy) = floor_y {
+                        if b.bbox.bottom() >= fy - 0.001 {
+                            return false;
+                        }
+                    }
+                    if table {
+                        b.bbox.y > cap.bottom() + 0.002 && b.bbox.bottom() <= 0.945
+                    } else {
+                        b.bbox.bottom() < cap.y - 0.003
+                            && b.bbox.y >= 0.052
+                            && b.bbox.bottom() > 0.055
+                    }
+                })
+                .map(|b| b.bbox)
+                .collect();
+            let mut label_used = vec![false; labels.len()];
+            loop {
+                let mut changed = false;
+                for (i, &r) in labels.iter().enumerate() {
+                    if label_used[i] {
+                        continue;
+                    }
+                    let dy = if table { 0.01 } else { 0.025 };
+                    if r.x <= merged.right() + 0.025
+                        && r.right() + 0.025 >= merged.x
+                        && r.y <= merged.bottom() + dy
+                        && r.bottom() + dy >= merged.y
+                    {
+                        merged = merged.union(r);
+                        label_used[i] = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+
+            let (pad_x, pad_y) = (0.003, 0.003);
+            let x0 = (merged.x - pad_x).max(0.);
+            let x1 = (merged.right() + pad_x).min(1.);
+            let (y0, y1) = if table {
+                let min_top = (cap.bottom() + 0.002).min(merged.y);
+                let max_bot = floor_y.map_or(1.0, |fy| (fy - 0.002).max(merged.bottom()));
+                (
+                    (merged.y - pad_y).max(min_top).max(0.),
+                    (merged.bottom() + pad_y).min(max_bot).min(1.),
+                )
+            } else {
+                let min_top = ceiling_y.map_or(0.0, |cy| (cy + 0.002).min(merged.y));
+                let max_bottom = (cap.y - 0.002).max(merged.y + 0.005);
+                (
+                    (merged.y - pad_y).max(min_top).max(0.),
+                    (merged.bottom() + pad_y).min(max_bottom).min(1.),
+                )
+            };
+            merged = Rect {
+                x: x0,
+                y: y0,
+                w: (x1 - x0).max(0.),
+                h: (y1 - y0).max(0.),
+            }
+            .clip();
             bbox = Some(merged);
         }
 
@@ -936,7 +1109,8 @@ fn figures(p: &Page, images: &[Rect], paths: &[Rect]) -> Vec<Figure> {
         if bbox.h < 0.02 || bbox.w < 0.08 {
             continue;
         }
-        output.push(Figure {
+        claimed.push(bbox);
+        slots[idx] = Some(Figure {
             id: String::new(),
             page: p.no,
             kind: if table { "table" } else { "figure" }.into(),
@@ -946,9 +1120,10 @@ fn figures(p: &Page, images: &[Rect], paths: &[Rect]) -> Vec<Figure> {
             img_path: String::new(),
             ai_analysis: String::new(),
             ai_chat: vec![],
+            manual_bbox: false,
         });
     }
-    output
+    slots.into_iter().flatten().collect()
 }
 
 fn paragraphs(lines: Vec<Block>, boundaries: &std::collections::HashSet<usize>) -> Vec<Block> {

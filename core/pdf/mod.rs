@@ -51,6 +51,21 @@ impl Rect {
             h: (self.bottom().min(1.) - y).max(0.),
         }
     }
+    pub fn intersect(self, b: Self) -> Self {
+        let x1 = self.x.max(b.x);
+        let y1 = self.y.max(b.y);
+        let x2 = self.right().min(b.right());
+        let y2 = self.bottom().min(b.bottom());
+        if x2 < x1 || y2 < y1 {
+            return Self::default();
+        }
+        Self {
+            x: x1,
+            y: y1,
+            w: x2 - x1,
+            h: y2 - y1,
+        }
+    }
     pub fn contains(self, x: f32, y: f32) -> bool {
         x >= self.x && x <= self.right() && y >= self.y && y <= self.bottom()
     }
@@ -64,7 +79,7 @@ pub struct Block {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bg: Option<[u8; 3]>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Figure {
     pub id: String,
     pub page: u32,
@@ -80,6 +95,14 @@ pub struct Figure {
     pub ai_analysis: String,
     #[serde(default, deserialize_with = "nullable_chat")]
     pub ai_chat: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub manual_bbox: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefreshOutcome {
+    pub figures: Vec<Figure>,
+    pub id_remaps: Vec<(String, String)>,
 }
 
 // Unused conversations can be absent or explicitly null in imported data.
@@ -98,6 +121,107 @@ impl Figure {
             .filter_map(|value| serde_json::from_value::<Self>(value).ok())
             .filter(|f| f.page > 0 && f.bbox.w > 0. && f.bbox.h > 0.)
             .collect()
+    }
+
+    pub fn merge_refresh(parsed: Vec<Self>, existing: &[Self]) -> RefreshOutcome {
+        if parsed.is_empty() && !existing.is_empty() {
+            return RefreshOutcome {
+                figures: existing.to_vec(),
+                id_remaps: vec![],
+            };
+        }
+        let mut used = vec![false; existing.len()];
+        let mut matched: Vec<Option<usize>> = vec![None; parsed.len()];
+
+        // Pass 1: exact ID match when (page, kind) agrees.
+        for (i, f) in parsed.iter().enumerate() {
+            if let Some(j) = existing.iter().enumerate().position(|(j, old)| {
+                !used[j] && old.id == f.id && old.page == f.page && old.kind == f.kind
+            }) {
+                used[j] = true;
+                matched[i] = Some(j);
+            }
+        }
+
+        // Pass 2: fallback by (page, kind) ordinal when figure IDs shifted.
+        for (i, f) in parsed.iter().enumerate() {
+            if matched[i].is_some() {
+                continue;
+            }
+            let ord = parsed[..i]
+                .iter()
+                .filter(|p| p.page == f.page && p.kind == f.kind)
+                .count();
+            let by_ord = existing
+                .iter()
+                .enumerate()
+                .filter(|(_, old)| old.page == f.page && old.kind == f.kind)
+                .nth(ord)
+                .and_then(|(j, _)| (!used[j]).then_some(j));
+            let found = by_ord.or_else(|| {
+                existing
+                    .iter()
+                    .enumerate()
+                    .position(|(j, old)| !used[j] && old.page == f.page && old.kind == f.kind)
+            });
+            if let Some(j) = found {
+                used[j] = true;
+                matched[i] = Some(j);
+            }
+        }
+
+        // Pass 3: fallback by matching caption + kind (e.g. if a manual_bbox moved across pages),
+        // or by ID alone only when not crossing pages with an unrelated manual_bbox.
+        for (i, f) in parsed.iter().enumerate() {
+            if matched[i].is_some() {
+                continue;
+            }
+            let by_caption = (!f.caption.is_empty()).then(|| {
+                existing.iter().enumerate().position(|(j, old)| {
+                    !used[j] && old.kind == f.kind && old.caption == f.caption
+                })
+            }).flatten();
+            let found = by_caption.or_else(|| {
+                existing.iter().enumerate().position(|(j, old)| {
+                    !used[j]
+                        && old.id == f.id
+                        && (!old.manual_bbox || old.page == f.page)
+                })
+            });
+            if let Some(j) = found {
+                used[j] = true;
+                matched[i] = Some(j);
+            }
+        }
+
+        let mut id_remaps = Vec::new();
+        let mut figures = Vec::with_capacity(parsed.len());
+        for (i, mut f) in parsed.into_iter().enumerate() {
+            if let Some(j) = matched[i] {
+                let old = &existing[j];
+                if !old.id.is_empty() && old.id != f.id {
+                    id_remaps.push((old.id.clone(), f.id.clone()));
+                }
+                if !old.caption_zh.is_empty() {
+                    f.caption_zh = old.caption_zh.clone();
+                }
+                if !old.ai_analysis.is_empty() {
+                    f.ai_analysis = old.ai_analysis.clone();
+                }
+                if !old.ai_chat.is_empty() {
+                    f.ai_chat = old.ai_chat.clone();
+                }
+                if old.manual_bbox {
+                    f.bbox = old.bbox;
+                    f.page = old.page;
+                    f.img_path = old.img_path.clone();
+                    f.manual_bbox = true;
+                }
+            }
+            figures.push(f);
+        }
+
+        RefreshOutcome { figures, id_remaps }
     }
 }
 

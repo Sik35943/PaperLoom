@@ -2,6 +2,7 @@ use super::*;
 use paperloom_core::db::AddCorpusInput;
 use serde_json::json;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::LazyLock;
 #[derive(Clone, Copy)]
 enum Lookup {
@@ -37,10 +38,40 @@ struct ReadingTask {
     _task: Task<()>,
 }
 
+pub(crate) struct FigureTask {
+    pub(crate) caption: bool,
+    pub(crate) _task: Task<()>,
+}
+
+fn assist_group_id(kind: &str, paper_id: i64, sub_id: u64) -> u64 {
+    let key = format!("assistant:{kind}:{paper_id}:{sub_id}");
+    xxhash_rust::xxh64::xxh64(key.as_bytes(), 0x517c_c1b7_2722_0a95)
+}
+
+fn fig_group_id(paper_id: i64, fig_id: &str, kind: &str, sub_id: u64) -> u64 {
+    let key = format!("assistant:fig:{paper_id}:{fig_id}:{kind}:{sub_id}");
+    xxhash_rust::xxh64::xxh64(key.as_bytes(), 0x517c_c1b7_2722_0a95)
+}
+
+fn clear_pdf_selection(cx: &Context<Desktop>) -> Option<Rc<dyn Fn(&mut Window, &mut App)>> {
+    let weak = cx.entity().downgrade();
+    Some(Rc::new(move |_, cx| {
+        let _ = weak.update(cx, |this, cx| {
+            if let Some(r) = &mut this.reader
+                && r.selection.take().is_some()
+            {
+                cx.notify();
+            }
+        });
+    }))
+}
+
 #[derive(Default)]
 pub(super) struct Assistant {
     streaming: HashMap<i64, String>,
     chat_scroll: ScrollHandle,
+    pub(crate) figure_scroll: ScrollHandle,
+    pub(crate) figure_thumbs_scroll: UniformListScrollHandle,
     pub(super) lookup_stream: Option<(i64, usize, String, String)>,
     pub(super) figure_streams: HashMap<(i64, String), String>,
     summarizing: HashMap<i64, ReadingTask>,
@@ -49,11 +80,11 @@ pub(super) struct Assistant {
     pub(super) translated: Option<(i64, usize, String, String)>,
     pub(super) align_hint: Option<(i64, usize, bool, String, String)>,
     pub(super) align_task: Option<Task<()>>,
-    pub(super) figures: HashMap<(i64, String), Task<()>>,
+    pub(crate) figures: HashMap<(i64, String), FigureTask>,
     pub(super) lookup: Option<Task<()>>,
     pending: HashSet<usize>,
-    thumbs: HashMap<usize, Arc<RenderImage>>,
-    failed: HashSet<usize>,
+    pub(crate) thumbs: HashMap<usize, Arc<RenderImage>>,
+    pub(crate) failed: HashSet<usize>,
     pub(super) active: Option<usize>,
 }
 impl Desktop {
@@ -163,8 +194,42 @@ impl Desktop {
         }
     }
     pub(super) fn stop_figure_task(&mut self, key: &(i64, String)) {
-        self.assistant.figures.remove(key);
-        self.assistant.figure_streams.remove(key);
+        let task = self.assistant.figures.remove(key);
+        let partial = self.assistant.figure_streams.remove(key).unwrap_or_default();
+        if task.as_ref().is_some_and(|t| t.caption) {
+            self.status = "已停止译图注".into();
+            return;
+        }
+        if task.is_some() && !partial.trim().is_empty() {
+            let stopped_turn = json!({
+                "role": "assistant",
+                "content": partial,
+                "stopped": true
+            });
+            let mut updated_chat = None;
+            if let Some(r) = self.reader.as_mut().filter(|r| r.item.id == key.0)
+                && let Some(fig) = r.figures.iter_mut().find(|f| f.id == key.1)
+            {
+                fig.ai_chat.push(stopped_turn.clone());
+                fig.ai_analysis = partial.clone();
+                updated_chat = Some(fig.ai_chat.clone());
+            } else if let Ok(Some(meta)) = self.db.metadata(key.0)
+                && let Some(mut fig) = pdf::Figure::from_metadata(&meta.figures_json)
+                    .into_iter()
+                    .find(|f| f.id == key.1)
+            {
+                fig.ai_chat.push(stopped_turn);
+                updated_chat = Some(fig.ai_chat);
+            }
+            if let Some(turns) = updated_chat
+                && let Err(e) =
+                    self.db
+                        .update_figure(key.0, &key.1, Some(&json!(turns).to_string()), None)
+            {
+                self.status = e;
+                return;
+            }
+        }
         self.status = "图表任务已停止".into();
     }
     pub(super) fn translate_selection(&mut self, cx: &mut Context<Self>) {
@@ -368,6 +433,10 @@ impl Desktop {
         use theme::{Btn, Palette, input_box, section_card, ubtn, ubtn_id};
         let dark = self.dark;
         let pal = Palette::of(dark);
+        let scale_factor = self.scale_factor;
+        let ro_sel = &self.ro_selection;
+        let host_focus = &self.focus;
+        let clear_pdf = clear_pdf_selection(cx);
         let r = self.reader.as_ref().unwrap();
         let id = r.item.id;
         let cur_page = r.page + 1;
@@ -375,8 +444,7 @@ impl Desktop {
             .id("chat")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.assistant.chat_scroll);
+            .overflow_y_scroll();
         list = list.child(self.summary_panel(cx));
         if let Some((_, page, source, partial)) = self
             .assistant
@@ -405,7 +473,17 @@ impl Desktop {
                     } else {
                         div()
                             .text_size(px(12.))
-                            .child(markdown::message(partial, dark))
+                            .child(markdown::selectable_message(
+                                ("lookup-stream-sel", id as usize),
+                                assist_group_id("lookup_stream", id, *page as u64),
+                                partial,
+                                dark,
+                                scale_factor,
+                                ro_sel.clone(),
+                                host_focus.clone(),
+                                clear_pdf.clone(),
+                                cx,
+                            ))
                             .into_any_element()
                     }),
             );
@@ -610,13 +688,27 @@ impl Desktop {
                                 },
                             )),
                     )
-                    .child(div().text_size(px(12.)).child(markdown::message(&zh, dark)))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .child(markdown::selectable_message(
+                                ("lookup-trans-sel", id as usize),
+                                assist_group_id("lookup_trans", id, page as u64),
+                                &zh,
+                                dark,
+                                scale_factor,
+                                ro_sel.clone(),
+                                host_focus.clone(),
+                                clear_pdf.clone(),
+                                cx,
+                            )),
+                    )
                     .when(has_math, |d| {
                         d.child(
                             div()
                                 .text_size(px(10.))
                                 .text_color(rgb(pal.muted))
-                                .child("轻量 Unicode 公式预览 · 点「复制 LaTeX」获取完整源码"),
+                                .child("块级公式已高精度排版 · 点「复制 LaTeX」获取完整源码"),
                         )
                     })
                     .when(!hints.is_empty(), |d| {
@@ -702,7 +794,17 @@ impl Desktop {
                 .child(
                     div()
                         .text_size(px(12.))
-                        .child(markdown::message(&m.content, dark)),
+                        .child(markdown::selectable_message(
+                            ("chat-msg-sel", m.id as usize),
+                            assist_group_id("chat_msg", id, m.id as u64),
+                            &m.content,
+                            dark,
+                            scale_factor,
+                            ro_sel.clone(),
+                            host_focus.clone(),
+                            clear_pdf.clone(),
+                            cx,
+                        )),
                 );
             if !is_user {
                 let pages = extract_cited_pages(&m.content);
@@ -785,16 +887,35 @@ impl Desktop {
                     .border_color(rgb(pal.accent_border))
                     .bg(rgb(pal.subtle))
                     .text_size(px(12.))
-                    .child(markdown::message(
-                        if s.is_empty() {
-                            "正在阅读相关段落，等待模型回复…"
-                        } else {
-                            s
-                        },
-                        dark,
-                    )),
+                    .child(if s.is_empty() {
+                        div()
+                            .text_color(rgb(pal.muted))
+                            .child("正在阅读相关段落，等待模型回复…")
+                            .into_any_element()
+                    } else {
+                        markdown::selectable_message(
+                            ("chat-stream-sel", id as usize),
+                            assist_group_id("chat_stream", id, 0),
+                            s,
+                            dark,
+                            scale_factor,
+                            ro_sel.clone(),
+                            host_focus.clone(),
+                            clear_pdf.clone(),
+                            cx,
+                        )
+                    }),
             );
-            pane = pane.child(list).child(ubtn(
+            let chat_box = scrollbar::vscroll_box(
+                "chat-scroll",
+                &self.assistant.chat_scroll,
+                dark,
+                false,
+                list,
+            )
+            .flex_1()
+            .min_h_0();
+            pane = pane.child(chat_box).child(ubtn(
                 cx,
                 dark,
                 Btn::Danger,
@@ -807,6 +928,15 @@ impl Desktop {
                 },
             ));
         } else {
+            let chat_box = scrollbar::vscroll_box(
+                "chat-scroll",
+                &self.assistant.chat_scroll,
+                dark,
+                false,
+                list,
+            )
+            .flex_1()
+            .min_h_0();
             let mut quick = div().flex().flex_wrap().gap_1();
             for (qi, (label, q)) in [
                 ("对比差异", "与其他工作相比，本文的主要差异是什么？"),
@@ -828,7 +958,7 @@ impl Desktop {
                     move |this, _, _, cx| this.ask(q.into(), cx),
                 ));
             }
-            pane = pane.child(list).child(quick).child(
+            pane = pane.child(chat_box).child(quick).child(
                 div()
                     .flex()
                     .items_center()
@@ -882,34 +1012,57 @@ impl Desktop {
             }
         };
 
+        let effective_question = if question.trim().is_empty() {
+            "解释图表的物理量、关键发现与结论。".to_string()
+        } else {
+            question
+        };
+        let history = fig.ai_chat.clone();
+        if !caption {
+            let mut updated_chat = fig.ai_chat.clone();
+            if updated_chat.is_empty() && !fig.ai_analysis.trim().is_empty() {
+                updated_chat.push(json!({"role": "assistant", "content": fig.ai_analysis}));
+            }
+            updated_chat.push(json!({"role": "user", "content": effective_question}));
+            if let Err(e) = db.update_figure(id, &fig.id, Some(&json!(updated_chat).to_string()), None) {
+                self.toast(e, cx);
+                return;
+            }
+            if let Some(r) = self.reader.as_mut().filter(|r| r.item.id == id)
+                && let Some(rf) = r.figures.iter_mut().find(|f| f.id == fig.id)
+            {
+                rf.ai_chat = updated_chat;
+                if fig.ai_chat.is_empty() && fig.ai_analysis.trim().is_empty() {
+                    rf.ai_analysis.clear();
+                }
+            }
+            self.assistant.figure_scroll.scroll_to_bottom();
+        }
+        self.assistant.figure_streams.insert(key.clone(), String::new());
         cx.notify();
         let (send, receive) = async_channel::unbounded();
+        let fig_for_bg = fig.clone();
+        let q_for_bg = effective_question.clone();
         let task = cx.background_executor().spawn(async move {
             let _permit = acquire_vision().await?;
             if caption {
                 let zh = cfg
                     .stream(
                         "翻译学术图注为简体中文。",
-                        &fig.caption,
+                        &fig_for_bg.caption,
                         |part| {
                             let _ = send.try_send(part.to_owned());
                         },
                     )
                     .await?;
-                db.update_figure(id, &fig.id, None, Some(&zh))?;
+                db.update_figure(id, &fig_for_bg.id, None, Some(&zh))?;
                 Ok::<_, String>((Some(zh), None))
             } else {
-                let crop = pdf::vision_image(&dir, fig.page, fig.bbox)?;
-                let mut turns = fig.ai_chat;
-                let question = if question.trim().is_empty() {
-                    "解释图表的物理量、关键发现与结论。".to_string()
-                } else {
-                    question
-                };
+                let crop = pdf::vision_image(&dir, fig_for_bg.page, fig_for_bg.bbox)?;
                 let prompt = format!(
-                    "图注 {}\n对话 {}\n追问 {question}",
-                    fig.caption,
-                    json!(turns)
+                    "图注 {}\n对话 {}\n追问 {q_for_bg}",
+                    fig_for_bg.caption,
+                    json!(history)
                 );
                 let answer = cfg
                     .stream_media(
@@ -921,39 +1074,72 @@ impl Desktop {
                         },
                     )
                     .await?;
-                turns.push(json!({"role":"user","content":question}));
-                turns.push(json!({"role":"assistant","content":answer}));
-                db.update_figure(id, &fig.id, Some(&json!(turns).to_string()), None)?;
-                Ok((None, Some((turns, answer))))
+                Ok((None, Some(answer)))
             }
         });
         let key_cb = key.clone();
         let handle = cx.spawn(async move |view, cx| {
             while let Ok(part) = receive.recv().await {
                 let _ = view.update(cx, |this, cx| {
-                    this.assistant
-                        .figure_streams
-                        .entry(key_cb.clone())
-                        .or_default()
-                        .push_str(&part);
+                    if let Some(stream) = this.assistant.figure_streams.get_mut(&key_cb) {
+                        stream.push_str(&part);
+                        if !caption {
+                            let scroll = &this.assistant.figure_scroll;
+                            let max_y = f32::from(scroll.max_offset().y);
+                            let off_y = f32::from(scroll.offset().y);
+                            if max_y <= 0.5 || max_y + off_y < 48. {
+                                scroll.scroll_to_bottom();
+                            }
+                        }
+                    }
                     cx.notify();
                 });
             }
             let result = task.await;
             let _ = view.update(cx, |this, cx| {
-                this.assistant.figures.remove(&key_cb);
+                if this.assistant.figures.remove(&key_cb).is_none() {
+                    return;
+                }
                 this.assistant.figure_streams.remove(&key_cb);
                 match result {
-                    Ok((caption, chat)) => {
-                        if let Some(r) = this.reader.as_mut().filter(|r| r.item.id == id)
-                            && let Some(fig) = r.figures.iter_mut().find(|f| f.id == key_cb.1)
+                    Ok((caption_zh, answer_opt)) => {
+                        if let Some(zh) = caption_zh
+                            && let Some(r) = this.reader.as_mut().filter(|r| r.item.id == id)
+                            && let Some(rf) = r.figures.iter_mut().find(|f| f.id == key_cb.1)
                         {
-                            if let Some(zh) = caption {
-                                fig.caption_zh = zh;
-                            }
-                            if let Some((turns, answer)) = chat {
-                                fig.ai_chat = turns;
-                                fig.ai_analysis = answer;
+                            rf.caption_zh = zh;
+                        }
+                        if let Some(answer) = answer_opt {
+                            let assistant_turn = json!({"role": "assistant", "content": answer});
+                            let mut latest_turns = if let Some(r) =
+                                this.reader.as_mut().filter(|r| r.item.id == id)
+                                && let Some(rf) = r.figures.iter_mut().find(|f| f.id == key_cb.1)
+                            {
+                                rf.ai_chat.push(assistant_turn.clone());
+                                rf.ai_analysis = answer.clone();
+                                Some(rf.ai_chat.clone())
+                            } else if let Ok(Some(meta)) = this.db.metadata(id)
+                                && let Some(mut df) =
+                                    pdf::Figure::from_metadata(&meta.figures_json)
+                                        .into_iter()
+                                        .find(|f| f.id == key_cb.1)
+                            {
+                                df.ai_chat.push(assistant_turn);
+                                Some(df.ai_chat)
+                            } else {
+                                None
+                            };
+                            if let Some(turns) = latest_turns.take()
+                                && let Err(e) = this.db.update_figure(
+                                    id,
+                                    &key_cb.1,
+                                    Some(&json!(turns).to_string()),
+                                    None,
+                                )
+                            {
+                                this.status = e;
+                                cx.notify();
+                                return;
                             }
                         }
                         this.status = "图表结果已保存".into();
@@ -963,7 +1149,13 @@ impl Desktop {
                 cx.notify();
             });
         });
-        self.assistant.figures.insert(key, handle);
+        self.assistant.figures.insert(
+            key,
+            FigureTask {
+                caption,
+                _task: handle,
+            },
+        );
     }
     pub(super) fn release_previews(&mut self, cx: &mut App) {
         self.assistant.active = None;
@@ -1115,9 +1307,16 @@ impl Desktop {
                     },
                     move |this, _, _, cx| {
                         if running > 0 {
-                            this.assistant.figures.retain(|key, _| key.0 != id);
-                            this.assistant.figure_streams.retain(|key, _| key.0 != id);
-                            this.status = "图表任务已停止".into();
+                            let keys: Vec<(i64, String)> = this
+                                .assistant
+                                .figures
+                                .keys()
+                                .filter(|k| k.0 == id)
+                                .cloned()
+                                .collect();
+                            for key in keys {
+                                this.stop_figure_task(&key);
+                            }
                             cx.notify();
                         } else if let Some(r) = &this.reader {
                             let figs = r.figures.clone();
@@ -1154,6 +1353,10 @@ impl Desktop {
         if let Some(ix) = self.assistant.active
             && let Some(f) = r.figures.get(ix)
         {
+            let scale_factor = self.scale_factor;
+            let ro_sel = &self.ro_selection;
+            let host_focus = &self.focus;
+            let clear_pdf = clear_pdf_selection(cx);
             let mut content = div()
                 .id("figure-conversation")
                 .children(preview)
@@ -1175,7 +1378,17 @@ impl Desktop {
                         div()
                             .text_size(px(11.5))
                             .text_color(rgb(pal.text_sec))
-                            .child(f.caption.clone()),
+                            .child(markdown::selectable_message(
+                                ("fig-cap-sel", ix),
+                                fig_group_id(id, &f.id, "cap", 0),
+                                &f.caption,
+                                dark,
+                                scale_factor,
+                                ro_sel.clone(),
+                                host_focus.clone(),
+                                clear_pdf.clone(),
+                                cx,
+                            )),
                     )
                 })
                 .when(!f.caption_zh.is_empty(), |d| {
@@ -1185,7 +1398,17 @@ impl Desktop {
                             .rounded_lg()
                             .bg(rgb(pal.accent_soft))
                             .text_size(px(12.))
-                            .child(f.caption_zh.clone()),
+                            .child(markdown::selectable_message(
+                                ("fig-capzh-sel", ix),
+                                fig_group_id(id, &f.id, "capzh", 0),
+                                &f.caption_zh,
+                                dark,
+                                scale_factor,
+                                ro_sel.clone(),
+                                host_focus.clone(),
+                                clear_pdf.clone(),
+                                cx,
+                            )),
                     )
                 });
             let mut latest_latex: Option<String> = None;
@@ -1196,12 +1419,23 @@ impl Desktop {
                 content = content.child(
                     theme::section_card(dark)
                         .text_size(px(12.))
-                        .child(markdown::message(&f.ai_analysis, dark)),
+                        .child(markdown::selectable_message(
+                            ("fig-legacy-sel", ix),
+                            fig_group_id(id, &f.id, "legacy", 0),
+                            &f.ai_analysis,
+                            dark,
+                            scale_factor,
+                            ro_sel.clone(),
+                            host_focus.clone(),
+                            clear_pdf.clone(),
+                            cx,
+                        )),
                 );
             }
-            for turn in &f.ai_chat {
+            for (ti, turn) in f.ai_chat.iter().enumerate() {
                 if let Some(text) = turn["content"].as_str() {
                     let is_user = turn["role"] == "user";
+                    let stopped = !is_user && turn["stopped"].as_bool().unwrap_or(false);
                     if !is_user && markdown::has_latex(text) {
                         latest_latex = Some(markdown::extract_latex(text));
                     }
@@ -1225,15 +1459,33 @@ impl Desktop {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(if is_user {
                                         pal.accent_text
+                                    } else if stopped {
+                                        if dark { 0xfbbf24 } else { 0xd97706 }
                                     } else {
                                         pal.muted
                                     }))
-                                    .child(if is_user { "追问" } else { "AI 解读" }),
+                                    .child(if is_user {
+                                        "追问"
+                                    } else if stopped {
+                                        "AI 解读 · 已停止"
+                                    } else {
+                                        "AI 解读"
+                                    }),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
-                                    .child(markdown::message(text, dark)),
+                                    .child(markdown::selectable_message(
+                                        ("fig-turn-sel", (ix << 12) ^ ti),
+                                        fig_group_id(id, &f.id, "turn", ti as u64),
+                                        text,
+                                        dark,
+                                        scale_factor,
+                                        ro_sel.clone(),
+                                        host_focus.clone(),
+                                        clear_pdf.clone(),
+                                        cx,
+                                    )),
                             ),
                     );
                 }
@@ -1249,15 +1501,67 @@ impl Desktop {
                 f.caption.clone()
             };
             let page = f.page;
-            let busy = self.assistant.figures.contains_key(&(id, fig_id.clone()));
-            if let Some(stream) = self.assistant.figure_streams.get(&(id, fig_id.clone())) {
+            let key = (id, fig_id.clone());
+            let busy = self.assistant.figures.contains_key(&key);
+            let caption_busy = self
+                .assistant
+                .figures
+                .get(&key)
+                .is_some_and(|t| t.caption);
+            let stream = self.assistant.figure_streams.get(&key);
+            if busy || stream.is_some() {
+                let stream_text = stream.map(String::as_str).unwrap_or("");
+                let header = div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(pal.accent_text))
+                    .child(if caption_busy {
+                        "译图注 · 生成中"
+                    } else {
+                        "AI 解读 · 生成中"
+                    });
+                let body: AnyElement = if stream_text.trim().is_empty() {
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(pal.muted))
+                        .child(if caption_busy {
+                            "正在翻译图注，等待模型首段输出…"
+                        } else {
+                            "正在读取图表，等待模型首段输出…"
+                        })
+                        .into_any_element()
+                } else {
+                    div()
+                        .text_size(px(12.))
+                        .child(markdown::selectable_message(
+                            ("fig-stream-sel", ix),
+                            fig_group_id(id, &f.id, "stream", 0),
+                            stream_text,
+                            dark,
+                            scale_factor,
+                            ro_sel.clone(),
+                            host_focus.clone(),
+                            clear_pdf.clone(),
+                            cx,
+                        ))
+                        .into_any_element()
+                };
                 content = content.child(
                     theme::section_card(dark)
                         .border_color(rgb(pal.accent_border))
-                        .text_size(px(12.))
-                        .child(markdown::message(stream, dark)),
+                        .child(header)
+                        .child(body),
                 );
             }
+            let content_box = scrollbar::vscroll_box(
+                "figure-conversation-scroll",
+                &self.assistant.figure_scroll,
+                dark,
+                false,
+                content,
+            )
+            .flex_1()
+            .min_h_0();
             let mut detail_bar = div()
                 .flex()
                 .items_center()
@@ -1296,7 +1600,7 @@ impl Desktop {
             }
             return panel
                 .child(detail_bar)
-                .child(content)
+                .child(content_box)
                 .child(theme::input_box(dark, &self.forms.follow_up))
                 .child(
                     div()
@@ -1318,9 +1622,11 @@ impl Desktop {
                                 }
                                 let prompt = this.forms.follow_up.read(cx).content.to_string();
                                 this.submit_figure(fig.clone(), false, prompt, cx);
-                                this.forms
-                                    .follow_up
-                                    .update(cx, |f, cx| f.set(String::new(), cx));
+                                if this.assistant.figures.contains_key(&key) {
+                                    this.forms
+                                        .follow_up
+                                        .update(cx, |f, cx| f.set(String::new(), cx));
+                                }
                             },
                         ))
                         .child(theme::ubtn_id(cx, dark, "fig-excerpt", theme::Btn::Outline, "摘录笔记", move |this, _, _, cx| {
@@ -1356,12 +1662,10 @@ impl Desktop {
                 )
                 .into_any_element();
         }
-        panel
-            .child(
-                uniform_list(
-                    "figure-thumbs",
-                    count,
-                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+        let thumbs_list = uniform_list(
+            "figure-thumbs",
+            count,
+            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
                         range
                             .filter_map(|ix| {
                                 let f = this.reader.as_ref()?.figures.get(ix)?.clone();
@@ -1533,6 +1837,15 @@ impl Desktop {
                             })
                             .collect::<Vec<_>>()
                     }),
+                );
+        panel
+            .child(
+                scrollbar::uniform_scroll_box(
+                    "figure-thumbs-scroll",
+                    &self.assistant.figure_thumbs_scroll,
+                    dark,
+                    false,
+                    thumbs_list,
                 )
                 .flex_1()
                 .min_h_0(),
@@ -1773,8 +2086,12 @@ impl Desktop {
         if let Some(cards) = &r.summary
             && !self.assistant.summary_hidden
         {
+            let scale_factor = self.scale_factor;
+            let ro_sel = &self.ro_selection;
+            let host_focus = &self.focus;
+            let clear_pdf = clear_pdf_selection(cx);
             let mut md = String::new();
-            for (key, title) in SECTIONS {
+            for (si, (key, title)) in SECTIONS.into_iter().enumerate() {
                 let text = cards[key].as_str().unwrap_or_default();
                 md.push_str(&format!("\n\n## {title}\n{text}"));
                 panel = panel
@@ -1786,7 +2103,21 @@ impl Desktop {
                             .text_color(rgb(pal.accent_text))
                             .child(title),
                     )
-                    .child(div().text_size(px(12.)).child(text.to_owned()));
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .child(markdown::selectable_message(
+                                ("summary-sec-sel", si),
+                                assist_group_id("summary_sec", r.item.id, si as u64),
+                                text,
+                                dark,
+                                scale_factor,
+                                ro_sel.clone(),
+                                host_focus.clone(),
+                                clear_pdf.clone(),
+                                cx,
+                            )),
+                    );
             }
             panel = panel.child(
                 ubtn(
@@ -1806,5 +2137,312 @@ impl Desktop {
             );
         }
         panel.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn submit_figure_seeds_legacy_shows_user_turn_immediately_and_persists_stopped_partial() {
+        run_submit_figure_test();
+    }
+
+    fn write_figure_pdf(path: &std::path::Path) {
+        use lopdf::{Document, Object, Stream, dictionary};
+        let mut doc = Document::with_version("1.5");
+        let pages = doc.new_object_id();
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding"
+        });
+        let image = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 2,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8
+            },
+            vec![80, 145, 200, 230, 235, 240, 80, 145, 200, 230, 235, 240],
+        ));
+        let resources = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F" => font },
+            "XObject" => dictionary! { "Chart" => image }
+        });
+        let content = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 230 0 0 140 120 490 cm /Chart Do Q BT /F 10 Tf 120 474 Td (Figure 1. Demo figure caption.) Tj ET"
+                .to_vec(),
+        ));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages,
+            "Resources" => resources,
+            "Contents" => content
+        });
+        doc.objects.insert(
+            pages,
+            dictionary! {
+                "Type" => "Pages",
+                "Count" => 1,
+                "Kids" => vec![Object::Reference(page)],
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 800.into()]
+            }
+            .into(),
+        );
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", root);
+        doc.save(path).unwrap();
+    }
+
+    fn read_http_req(socket: &std::net::TcpStream) {
+        use std::io::{BufRead, BufReader, Read};
+        let mut reader = BufReader::new(socket);
+        let mut len = 0usize;
+        for line in reader.by_ref().lines() {
+            let line = line.unwrap().to_ascii_lowercase();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(v) = line.strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body).unwrap();
+    }
+
+    fn run_submit_figure_test() {
+        use super::*;
+        use gpui::TestAppContext;
+        use paperloom_core::db::UpsertProviderInput;
+        use std::{
+            io::Write,
+            net::TcpListener,
+            sync::mpsc,
+            time::{Duration, Instant},
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let pdf_dir = dir.join("papers").join("fig_r2_hash");
+        std::fs::create_dir_all(&pdf_dir).unwrap();
+        let pdf_path = pdf_dir.join("original.pdf");
+        write_figure_pdf(&pdf_path);
+
+        let db = Arc::new(Database::open(&dir.join("library.db")).unwrap());
+        let (item, _) = db
+            .create_or_get_paper_by_hash("fig_r2_hash", "Figure R2 Paper", None)
+            .unwrap();
+        let parsed = pdf::parser::parse(&pdf_path, false).unwrap();
+        parsed.ingest(&db, item.id).unwrap();
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let (gate1_tx, gate1_rx) = mpsc::channel::<()>();
+        let (gate2_tx, gate2_rx) = mpsc::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            // 1. Follow-up stream: send partial chunk then wait for stop
+            let mut s1 = server.accept().unwrap().0;
+            read_http_req(&s1);
+            let chunk1 = r#"{"choices":[{"delta":{"content":"Partial "}}]}"#;
+            write!(
+                s1,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk1}\r\n\r\n"
+            )
+            .unwrap();
+            s1.flush().unwrap();
+            let _ = gate1_rx.recv_timeout(Duration::from_secs(5));
+            drop(s1);
+
+            // 2. Caption translation stream: send partial chunk then wait for stop
+            let mut s2 = server.accept().unwrap().0;
+            read_http_req(&s2);
+            let chunk2 = r#"{"choices":[{"delta":{"content":"图注部分"}}]}"#;
+            write!(
+                s2,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk2}\r\n\r\n"
+            )
+            .unwrap();
+            s2.flush().unwrap();
+            let _ = gate2_rx.recv_timeout(Duration::from_secs(5));
+            drop(s2);
+
+            // 3. Normal completion stream
+            let mut s3 = server.accept().unwrap().0;
+            read_http_req(&s3);
+            let c3a = r#"{"choices":[{"delta":{"content":"Full "}}]}"#;
+            let c3b = r#"{"choices":[{"delta":{"content":"reply"}}]}"#;
+            write!(
+                s3,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {c3a}\r\n\r\ndata: {c3b}\r\n\r\ndata: [DONE]\r\n\r\n"
+            )
+            .unwrap();
+            s3.flush().unwrap();
+        });
+
+        db.save_provider_and_routes(
+            UpsertProviderInput {
+                id: None,
+                name: "MockSSE".into(),
+                format: "openai".into(),
+                base_url: format!("http://{addr}/v1"),
+                api_key: "fixture".into(),
+                enabled_models: r#"[{"id":"gpt-4o","vision":true,"disable_temp":true}]"#.into(),
+            },
+            None,
+            [
+                None,
+                Some((None, "gpt-4o".into())),
+                Some((None, "gpt-4o".into())),
+                Some((None, "gpt-4o".into())),
+            ],
+        )
+        .unwrap();
+
+        let mut reader = Reader::load(item.clone(), db.clone(), pdf_dir, false).unwrap();
+        assert_eq!(reader.figures.len(), 1);
+        reader.figures[0].ai_analysis = "Legacy summary".into();
+        let fig = reader.figures[0].clone();
+        let key = (item.id, fig.id.clone());
+
+        let mut cx = TestAppContext::single();
+        let win = cx.add_window(|window, cx| {
+            let mut d = Desktop::new(db.clone(), dir.clone(), dir.clone(), window, cx);
+            d.reader = Some(reader);
+            d
+        });
+
+        // 1. Submit follow-up: legacy ai_analysis seeded & user turn added immediately
+        win.update(&mut cx, |d, _, cx| {
+            d.submit_figure(fig.clone(), false, "What does axis X mean?".into(), cx);
+            assert!(d.assistant.figures.get(&key).is_some_and(|t| !t.caption));
+            assert!(d.assistant.figure_streams.contains_key(&key));
+            let chat = &d.reader.as_ref().unwrap().figures[0].ai_chat;
+            assert_eq!(chat.len(), 2);
+            assert_eq!(chat[0]["role"], "assistant");
+            assert_eq!(chat[0]["content"], "Legacy summary");
+            assert_eq!(chat[1]["role"], "user");
+            assert_eq!(chat[1]["content"], "What does axis X mean?");
+        })
+        .unwrap();
+
+        let persisted_immediate = db.metadata(item.id).unwrap().unwrap();
+        let figs_immediate = pdf::Figure::from_metadata(&persisted_immediate.figures_json);
+        assert_eq!(figs_immediate[0].ai_chat.len(), 2);
+        assert_eq!(figs_immediate[0].ai_chat[1]["content"], "What does axis X mean?");
+
+        // Wait for partial chunk to arrive
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            let got = win
+                .read_with(&cx, |d, _| {
+                    d.assistant
+                        .figure_streams
+                        .get(&key)
+                        .is_some_and(|s| s == "Partial ")
+                })
+                .unwrap();
+            if got {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            win.read_with(&cx, |d, _| d
+                .assistant
+                .figure_streams
+                .get(&key)
+                .is_some_and(|s| s == "Partial "))
+                .unwrap()
+        );
+
+        // Stop mid-stream -> persists partial turn with stopped: true
+        win.update(&mut cx, |d, _, _| {
+            d.stop_figure_task(&key);
+            assert!(!d.assistant.figures.contains_key(&key));
+            assert!(!d.assistant.figure_streams.contains_key(&key));
+            let chat = &d.reader.as_ref().unwrap().figures[0].ai_chat;
+            assert_eq!(chat.len(), 3);
+            assert_eq!(chat[2]["role"], "assistant");
+            assert_eq!(chat[2]["content"], "Partial ");
+            assert_eq!(chat[2]["stopped"], true);
+        })
+        .unwrap();
+        let _ = gate1_tx.send(());
+
+        let persisted_stopped = db.metadata(item.id).unwrap().unwrap();
+        let figs_stopped = pdf::Figure::from_metadata(&persisted_stopped.figures_json);
+        assert_eq!(figs_stopped[0].ai_chat.len(), 3);
+        assert_eq!(figs_stopped[0].ai_chat[2]["stopped"], true);
+        assert_eq!(figs_stopped[0].ai_chat[2]["content"], "Partial ");
+
+        // 2. Caption translation stop guard: must NOT touch ai_chat
+        let fig_after_stop = figs_stopped[0].clone();
+        win.update(&mut cx, |d, _, cx| {
+            d.submit_figure(fig_after_stop.clone(), true, String::new(), cx);
+            assert!(d.assistant.figures.get(&key).is_some_and(|t| t.caption));
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            let got = win
+                .read_with(&cx, |d, _| {
+                    d.assistant
+                        .figure_streams
+                        .get(&key)
+                        .is_some_and(|s| s == "图注部分")
+                })
+                .unwrap();
+            if got {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        win.update(&mut cx, |d, _, _| {
+            d.stop_figure_task(&key);
+            assert_eq!(d.status, "已停止译图注");
+            assert_eq!(d.reader.as_ref().unwrap().figures[0].ai_chat.len(), 3);
+        })
+        .unwrap();
+        let _ = gate2_tx.send(());
+
+        // 3. Empty question uses default prompt and completes cleanly without stopped flag
+        win.update(&mut cx, |d, _, cx| {
+            let cur_fig = d.reader.as_ref().unwrap().figures[0].clone();
+            d.submit_figure(cur_fig, false, "   ".into(), cx);
+            let chat = &d.reader.as_ref().unwrap().figures[0].ai_chat;
+            assert_eq!(chat.len(), 4);
+            assert_eq!(chat[3]["role"], "user");
+            assert_eq!(chat[3]["content"], "解释图表的物理量、关键发现与结论。");
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            let done = win
+                .read_with(&cx, |d, _| !d.assistant.figures.contains_key(&key))
+                .unwrap();
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        win.read_with(&cx, |d, _| {
+            assert!(!d.assistant.figures.contains_key(&key));
+            let fig = &d.reader.as_ref().unwrap().figures[0];
+            assert_eq!(fig.ai_chat.len(), 5);
+            assert_eq!(fig.ai_chat[4]["role"], "assistant");
+            assert_eq!(fig.ai_chat[4]["content"], "Full reply");
+            assert!(fig.ai_chat[4].get("stopped").is_none());
+            assert_eq!(fig.ai_analysis, "Full reply");
+        })
+        .unwrap();
+
+        server_thread.join().unwrap();
     }
 }

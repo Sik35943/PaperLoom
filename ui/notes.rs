@@ -300,6 +300,7 @@ impl Desktop {
             .id("note-lines")
             .flex_1()
             .min_h_0()
+            .pr(px(10.))
             .overflow_y_scroll();
         if r.note.trim().is_empty() && !self.show_templates {
             content = content.child(
@@ -685,6 +686,15 @@ impl Desktop {
             .gap_1p5()
             .child(input_box(dark, &self.entry))
             .child(actions);
+        let content = scrollbar::vscroll_box(
+            "note-lines-scroll",
+            &self.notes_scroll,
+            dark,
+            false,
+            content,
+        )
+        .flex_1()
+        .min_h_0();
         if map {
             panel.child(content).child(editor).into_any_element()
         } else {
