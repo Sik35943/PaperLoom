@@ -66,6 +66,7 @@ struct FigureWindow {
     desktop: WeakEntity<Desktop>,
     renderer: Arc<pdf::renderer::Renderer>,
     dark: bool,
+    font_size: f32,
     paper: i64,
     fig: pdf::Figure,
     focus: FocusHandle,
@@ -104,6 +105,7 @@ impl Desktop {
         };
         let paper = r.item.id;
         let dark = self.dark;
+        let font_size = self.assistant_font_size;
         let renderer = r.original.clone();
         let desktop = cx.entity();
         let bounds = Bounds::centered(None, size(px(960.), px(672.)), cx);
@@ -127,6 +129,7 @@ impl Desktop {
                     desktop: desktop.downgrade(),
                     renderer,
                     dark,
+                    font_size,
                     paper,
                     fig,
                     focus,
@@ -156,14 +159,17 @@ impl Desktop {
                     status: String::new(),
                 };
                 view.dark = desktop.read(cx).dark;
+                view.font_size = desktop.read(cx).assistant_font_size;
                 view.input
                     .update(cx, |field, cx| field.set_dark(view.dark, cx));
                 view.sync(desktop.read(cx));
                 cx.observe(&desktop, |this, desktop, cx| {
-                    let dark = desktop.read(cx).dark;
+                    let parent = desktop.read(cx);
+                    let dark = parent.dark;
                     this.dark = dark;
+                    this.font_size = parent.assistant_font_size;
+                    this.sync(parent);
                     this.input.update(cx, |field, cx| field.set_dark(dark, cx));
-                    this.sync(desktop.read(cx));
                     cx.notify();
                 })
                 .detach();
@@ -873,6 +879,7 @@ impl Render for FigureWindow {
         let gid_base = (self.paper as u64).wrapping_mul(100_003);
         let focus = self.focus.clone();
         let ro_sel = self.ro_selection.clone();
+        let font_size = self.font_size;
 
         let mut chat = div()
             .id("conversation")
@@ -882,12 +889,13 @@ impl Render for FigureWindow {
             .p_3()
             .pr(px(14.));
         if !self.fig.caption.is_empty() {
-            let cap_el = markdown::selectable_message(
+            let cap_el = markdown::selectable_message_sized(
                 "fw-caption-msg",
                 gid_base.wrapping_add(1),
                 &self.fig.caption,
                 dark,
                 scale_factor,
+                font_size,
                 ro_sel.clone(),
                 focus.clone(),
                 None,
@@ -896,18 +904,19 @@ impl Render for FigureWindow {
             chat = chat.child(
                 div()
                     .mb_2()
-                    .text_size(px(12.5))
+                    .text_size(px(font_size))
                     .text_color(rgb(pal.text_sec))
                     .child(cap_el),
             );
         }
         if !self.fig.caption_zh.is_empty() {
-            let cap_zh_el = markdown::selectable_message(
+            let cap_zh_el = markdown::selectable_message_sized(
                 "fw-caption-zh-msg",
                 gid_base.wrapping_add(2),
                 &self.fig.caption_zh,
                 dark,
                 scale_factor,
+                font_size,
                 ro_sel.clone(),
                 focus.clone(),
                 None,
@@ -919,7 +928,7 @@ impl Render for FigureWindow {
                     .mb_2()
                     .rounded_lg()
                     .bg(rgb(pal.accent_soft))
-                    .text_size(px(12.))
+                    .text_size(px(font_size))
                     .text_color(rgb(pal.text))
                     .child(cap_zh_el),
             );
@@ -936,7 +945,7 @@ impl Render for FigureWindow {
                     .mt_2()
                     .bg(rgb(pal.accent_soft))
                     .text_color(rgb(pal.accent_text))
-                    .text_size(px(12.5))
+                    .text_size(px(font_size))
                     .child("点「解读」获取整张图的分析，或直接输入想问的细节。"),
             );
         }
@@ -946,12 +955,13 @@ impl Render for FigureWindow {
                 latest_latex = Some(markdown::extract_latex(&self.fig.ai_analysis));
             }
             let raw_copy = self.fig.ai_analysis.clone();
-            let body_el = markdown::selectable_message(
+            let body_el = markdown::selectable_message_sized(
                 "fw-legacy-msg",
                 gid_base.wrapping_add(3),
                 &self.fig.ai_analysis,
                 dark,
                 scale_factor,
+                font_size,
                 ro_sel.clone(),
                 focus.clone(),
                 None,
@@ -965,7 +975,7 @@ impl Render for FigureWindow {
                     .bg(rgb(pal.subtle))
                     .border_1()
                     .border_color(rgb(pal.border))
-                    .text_size(px(12.5))
+                    .text_size(px(font_size))
                     .child(
                         div()
                             .flex()
@@ -974,7 +984,7 @@ impl Render for FigureWindow {
                             .mb_1()
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px((font_size - 1.0).clamp(10.5, 16.)))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(pal.muted))
                                     .child("AI 解读"),
@@ -1009,12 +1019,13 @@ impl Render for FigureWindow {
                 if !is_user && markdown::has_latex(s) {
                     latest_latex = Some(markdown::extract_latex(s));
                 }
-                let body_el = markdown::selectable_message(
+                let body_el = markdown::selectable_message_sized(
                     ("fw-turn-msg", tix),
                     gid_base.wrapping_add(100 + tix as u64),
                     s,
                     dark,
                     scale_factor,
+                    font_size,
                     ro_sel.clone(),
                     focus.clone(),
                     None,
@@ -1041,7 +1052,7 @@ impl Render for FigureWindow {
                     .mb_1()
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px((font_size - 1.0).clamp(10.5, 16.)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(header_color))
                             .child(header_label),
@@ -1078,7 +1089,7 @@ impl Render for FigureWindow {
                             pal.border
                         }))
                         .bg(rgb(if is_user { pal.accent_soft } else { pal.subtle }))
-                        .text_size(px(12.5))
+                        .text_size(px(font_size))
                         .child(header)
                         .child(body_el),
                 );
@@ -1095,12 +1106,13 @@ impl Render for FigureWindow {
             } else {
                 self.text.as_str()
             };
-            let stream_el = markdown::selectable_message(
+            let stream_el = markdown::selectable_message_sized(
                 "fw-stream-msg",
                 gid_base.wrapping_add(99_999),
                 stream_body_text,
                 dark,
                 scale_factor,
+                font_size,
                 ro_sel.clone(),
                 focus.clone(),
                 None,
@@ -1114,10 +1126,10 @@ impl Render for FigureWindow {
                     .border_1()
                     .border_color(rgb(pal.accent_border))
                     .bg(rgb(pal.subtle))
-                    .text_size(px(12.5))
+                    .text_size(px(font_size))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px((font_size - 1.0).clamp(10.5, 16.)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(pal.accent_text))
                             .mb_1()
@@ -1587,6 +1599,58 @@ impl Render for FigureWindow {
                     },
                 ))
                 .child(div().flex_1())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(pal.muted))
+                                .child("字号"),
+                        )
+                        .child(fbtn_id(
+                            cx,
+                            dark,
+                            "fw-fs-dec",
+                            theme::Btn::Outline,
+                            "−",
+                            |this, _, _, cx| {
+                                if let Some(d) = this.desktop.upgrade() {
+                                    let next = this.font_size - 1.;
+                                    d.update(cx, |d, cx| d.set_assistant_font_size(next, cx));
+                                }
+                            },
+                        ))
+                        .child(fbtn_id(
+                            cx,
+                            dark,
+                            "fw-fs-val",
+                            theme::Btn::Outline,
+                            format!("{font_size:.0}"),
+                            |this, _, _, cx| {
+                                if let Some(d) = this.desktop.upgrade() {
+                                    d.update(cx, |d, cx| {
+                                        d.set_assistant_font_size(DEFAULT_ASSISTANT_FONT_SIZE, cx)
+                                    });
+                                }
+                            },
+                        ))
+                        .child(fbtn_id(
+                            cx,
+                            dark,
+                            "fw-fs-inc",
+                            theme::Btn::Outline,
+                            "+",
+                            |this, _, _, cx| {
+                                if let Some(d) = this.desktop.upgrade() {
+                                    let next = this.font_size + 1.;
+                                    d.update(cx, |d, cx| d.set_assistant_font_size(next, cx));
+                                }
+                            },
+                        )),
+                )
                 .child(fbtn(
                     cx,
                     dark,
@@ -1881,6 +1945,38 @@ impl Render for FigureWindow {
                         |this, _, _, cx| this.clear_chat(cx),
                     ));
             }
+        }
+        if !self.ro_selection.is_dragging()
+            && let Some(sel) = self.ro_selection.selected_text()
+            && !sel.trim().is_empty()
+        {
+            let fig_ctx = format!(
+                "【{} 图解】\n图注：{}\n{}",
+                self.fig.id,
+                self.fig.caption,
+                self.fig.ai_analysis
+            );
+            let quote = sel.trim().to_owned();
+            actions = actions.child(fbtn_id(
+                cx,
+                dark,
+                "fw-sel-btw",
+                theme::Btn::Primary,
+                "💬 BTW 追问选中",
+                move |this, _, _, cx| {
+                    this.ro_selection.clear();
+                    if let Some(desktop) = this.desktop.upgrade() {
+                        let q = quote.clone();
+                        let ctx_str = fig_ctx.clone();
+                        desktop.update(cx, |d, cx| {
+                            if d.reader.as_ref().is_some_and(|r| r.item.id == this.paper) {
+                                d.start_btw_from_chat(q, None, ctx_str, true, None, cx);
+                            }
+                        });
+                    }
+                    cx.notify();
+                },
+            ));
         }
         if let Some(latex) = latest_latex {
             actions = actions.child(fbtn(
@@ -2189,6 +2285,7 @@ mod tests {
                 desktop: d_ent.downgrade(),
                 renderer,
                 dark: false,
+                font_size: DEFAULT_ASSISTANT_FONT_SIZE,
                 paper: item.id,
                 fig,
                 focus: cx.focus_handle(),
@@ -2328,6 +2425,7 @@ mod tests {
                 desktop: d_ent.downgrade(),
                 renderer,
                 dark: false,
+                font_size: DEFAULT_ASSISTANT_FONT_SIZE,
                 paper: item.id,
                 fig,
                 focus: cx.focus_handle(),

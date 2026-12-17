@@ -611,8 +611,105 @@ impl Scan<'_> {
     }
 }
 
-fn parse_page(doc: &Document, no: u32, id: ObjectId) -> Result<(Page, bool), String> {
-    let [x, y, r, b] = bounds(doc, id);
+fn extract_plain_text_links(runs: &[Block], existing: &mut Vec<PdfLink>) {
+    for run in runs {
+        let text = run.text.as_str();
+        let total_chars = text.chars().count();
+        if total_chars < 8 || run.bbox.w <= 0.001 || run.bbox.h <= 0.001 {
+            continue;
+        }
+        let lower = text.to_ascii_lowercase();
+        let mut search_from = 0usize;
+        while search_from < lower.len() {
+            let next_http = lower[search_from..].find("http://").map(|i| search_from + i);
+            let next_https = lower[search_from..].find("https://").map(|i| search_from + i);
+            let next_www = lower[search_from..].find("www.").map(|i| search_from + i);
+            let Some(start) = [next_http, next_https, next_www]
+                .into_iter()
+                .flatten()
+                .min()
+            else {
+                break;
+            };
+            if start > 0 {
+                let prev = text[..start].chars().next_back().unwrap_or(' ');
+                if prev.is_alphanumeric() || prev == '/' || prev == '.' || prev == '@' {
+                    search_from = start + 4;
+                    continue;
+                }
+            }
+            let tail = &text[start..];
+            let raw_len = tail
+                .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+                .unwrap_or(tail.len());
+            let mut candidate = &tail[..raw_len];
+            // Strip common sentence-ending punctuation while balancing parentheses.
+            loop {
+                let Some(last) = candidate.chars().next_back() else {
+                    break;
+                };
+                let strip = match last {
+                    '.' | ',' | ';' | ':' | '!' | '?' | ']' | '}' | '。' | '，' | '；' | '）' => {
+                        true
+                    }
+                    ')' => {
+                        let opens = candidate.bytes().filter(|&b| b == b'(').count();
+                        let closes = candidate.bytes().filter(|&b| b == b')').count();
+                        closes > opens
+                    }
+                    _ => false,
+                };
+                if strip {
+                    candidate = &candidate[..candidate.len() - last.len_utf8()];
+                } else {
+                    break;
+                }
+            }
+            search_from = start + raw_len.max(4);
+            let Some(url) = super::codec::normalize_external_url(candidate, None) else {
+                continue;
+            };
+            // Require a plausible host part after scheme.
+            let after_scheme = url
+                .split_once("://")
+                .map(|(_, r)| r)
+                .unwrap_or("");
+            if !after_scheme.contains('.') || after_scheme.len() < 4 {
+                continue;
+            }
+            let c_start = text[..start].chars().count();
+            let c_len = candidate.chars().count();
+            let rect = Rect {
+                x: run.bbox.x + (c_start as f32 / total_chars as f32) * run.bbox.w,
+                y: run.bbox.y,
+                w: (c_len as f32 / total_chars as f32) * run.bbox.w,
+                h: run.bbox.h,
+            }
+            .clip();
+            if rect.w <= 0.001 || rect.h <= 0.001 {
+                continue;
+            }
+            let cx = rect.x + rect.w * 0.5;
+            let cy = rect.y + rect.h * 0.5;
+            if existing.iter().any(|l| l.bbox.contains(cx, cy)) {
+                continue;
+            }
+            existing.push(PdfLink {
+                bbox: rect,
+                target: LinkTarget::Uri(url),
+            });
+        }
+    }
+}
+
+fn parse_page(
+    doc: &Document,
+    no: u32,
+    id: ObjectId,
+    link_ctx: &super::codec::LinkContext,
+) -> Result<(Page, bool), String> {
+    let page_bounds = bounds(doc, id);
+    let [x, y, r, b] = page_bounds;
     let (width, height) = ((r - x).max(1.), (b - y).max(1.));
     let mut p = Page {
         no,
@@ -683,6 +780,8 @@ fn parse_page(doc: &Document, no: u32, id: ObjectId) -> Result<(Page, bool), Str
         }
     }
     p.runs = p.blocks.clone();
+    p.links = super::codec::extract_page_links(doc, no, id, page_bounds, link_ctx);
+    extract_plain_text_links(&p.runs, &mut p.links);
     // Fragments on the same baseline as a protected formula must not merge
     // with the next full-width line: its union would cover the formula.
     let mut boundaries = std::collections::HashSet::new();
@@ -1183,9 +1282,10 @@ fn parse_inner(path: &Path, ocr: bool) -> Result<Paper, String> {
     if pages.is_empty() {
         return Err("文档中没有可读页面".into());
     }
+    let link_ctx = super::codec::LinkContext::new(&doc, &pages);
     let parsed = pages
         .par_iter()
-        .map(|&(n, id)| parse_page(&doc, n, id))
+        .map(|&(n, id)| parse_page(&doc, n, id, &link_ctx))
         .collect::<Result<Vec<_>, _>>()?;
     let info = doc
         .trailer

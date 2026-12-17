@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod annotations;
 mod assistant;
+mod btw_window;
 mod corpus;
 mod figure_window;
 mod graph;
@@ -212,7 +213,12 @@ struct Desktop {
     pub(crate) sel_trans_scroll: ScrollHandle,
     pub(crate) append_dock_scroll: ScrollHandle,
     pub(crate) ro_selection: selectable_text::SelectionController,
+    pub(crate) hover_link: Option<String>,
+    pub(crate) assistant_font_size: f32,
 }
+pub(crate) const DEFAULT_ASSISTANT_FONT_SIZE: f32 = 12.0;
+pub(crate) const MIN_ASSISTANT_FONT_SIZE: f32 = 10.0;
+pub(crate) const MAX_ASSISTANT_FONT_SIZE: f32 = 22.0;
 impl Desktop {
     fn new(
         db: Arc<Database>,
@@ -227,6 +233,14 @@ impl Desktop {
         let dark = settings.get("theme").is_some_and(|s| s == "dark");
         let trans_engine =
             TransEngine::from_setting(settings.get("trans_engine").map(String::as_str));
+        let assistant_font_size = settings
+            .get("assistant_font_size")
+            .and_then(|s| s.parse::<f32>().ok())
+            .map(|v| {
+                v.round()
+                    .clamp(MIN_ASSISTANT_FONT_SIZE, MAX_ASSISTANT_FONT_SIZE)
+            })
+            .unwrap_or(DEFAULT_ASSISTANT_FONT_SIZE);
         let search = cx.new(|cx| TextInput::new("搜索文献、正文、笔记", dark, cx));
         let entry = cx.new(|cx| TextInput::new("输入笔记", dark, cx));
         cx.observe(&entry, |this, field, cx| {
@@ -343,6 +357,8 @@ impl Desktop {
             sel_trans_scroll: ScrollHandle::new(),
             append_dock_scroll: ScrollHandle::new(),
             ro_selection: selectable_text::SelectionController::new(),
+            hover_link: None,
+            assistant_font_size,
         };
         this.select_model("");
         cx.observe(&this.forms.model_search, |this, _, cx| {
@@ -402,6 +418,20 @@ impl Desktop {
         let val = engine.as_str().to_owned();
         self.settings.insert("trans_engine".into(), val.clone());
         let _ = self.db.set_setting("trans_engine", &val);
+    }
+    pub(crate) fn set_assistant_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        let clamped = size
+            .round()
+            .clamp(MIN_ASSISTANT_FONT_SIZE, MAX_ASSISTANT_FONT_SIZE);
+        if (clamped - self.assistant_font_size).abs() < 0.01 {
+            return;
+        }
+        self.assistant_font_size = clamped;
+        let val = format!("{clamped:.0}");
+        self.settings
+            .insert("assistant_font_size".into(), val.clone());
+        let _ = self.db.set_setting("assistant_font_size", &val);
+        cx.notify();
     }
     fn sync_input_theme(&mut self, cx: &mut Context<Self>) {
         let dark = self.dark;
@@ -688,12 +718,15 @@ impl Desktop {
         self.map = Default::default();
         self.gesture = Default::default();
         self.reader_drag = None;
+        self.hover_link = None;
+        self.assistant.active_btw = None;
         self.forms.editing = None;
         self.paper_menu = None;
         for field in [
             &self.forms.question,
             &self.forms.follow_up,
             &self.forms.comment,
+            &self.forms.btw_input,
         ] {
             field.update(cx, |f, cx| f.set(String::new(), cx));
         }
@@ -1044,6 +1077,7 @@ impl Desktop {
                             cx,
                             move |this, _, _, cx| {
                                 if let Some(r) = &mut this.reader {
+                                    r.push_jump_history();
                                     r.jump(page);
                                 }
                                 cx.notify();
@@ -2848,6 +2882,21 @@ impl Render for Desktop {
                     cx.stop_propagation();
                     return;
                 }
+                if let Some(tid) = this.assistant.active_btw
+                    && k.key == "enter"
+                    && this.forms.btw_input.focus_handle(cx).is_focused(window)
+                    && !this.forms.btw_input.read(cx).composing()
+                {
+                    let q = this.forms.btw_input.read(cx).content.trim().to_owned();
+                    if !q.is_empty() && !this.assistant.btw_tasks.contains_key(&tid) {
+                        this.forms
+                            .btw_input
+                            .update(cx, |f, cx| f.set(String::new(), cx));
+                        this.submit_btw(tid, q, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.right && this.panel == Panel::Chat && k.key == "enter"
                     && this.forms.question.focus_handle(cx).is_focused(window) && !this.forms.question.read(cx).composing() {
                     this.ask(this.forms.question.read(cx).content.trim().to_owned(), cx);
@@ -2893,6 +2942,8 @@ impl Render for Desktop {
                         this.paper_menu = None;
                         this.creating_folder = None;
                         this.adding_tag = false;
+                    } else if this.assistant.active_btw.take().is_some() {
+                        window.focus(&this.focus, cx);
                     } else if this.gesture.crop || this.gesture.captured.is_some() {
                         this.cancel_lookup();
                         this.gesture.cancel_drag();
@@ -2921,6 +2972,10 @@ impl Render for Desktop {
                 if k.modifiers.alt && k.key == "c" {
                     this.gesture.append = !this.gesture.append;
                     cx.notify();
+                    return;
+                }
+                if k.modifiers.alt && k.key == "left" {
+                    this.jump_back(cx);
                     return;
                 }
                 if !this.focus.is_focused(window) {
@@ -2973,7 +3028,13 @@ impl Render for Desktop {
                     .text_size(px(11.))
                     .text_color(rgb(pal.muted))
                     .truncate()
-                    .child(if graph_open { "滚轮缩放   ·   拖动画布   ·   双击编辑节点   ·   点图片查看图解   ·   点页码定位   ·   Esc 返回".to_owned() } else { self.status.clone() }),
+                    .child(if graph_open {
+                        "滚轮缩放   ·   拖动画布   ·   双击编辑节点   ·   点图片查看图解   ·   点页码定位   ·   Esc 返回".to_owned()
+                    } else if let Some(hint) = &self.hover_link {
+                        hint.clone()
+                    } else {
+                        self.status.clone()
+                    }),
             )
             .when(self.show_trans_menu, |root| {
                 let menu_w = 328.;
@@ -3181,6 +3242,19 @@ impl Render for Desktop {
                     .child(menu),
                 )
             })
+            .when(!graph_open, |root| {
+                let right_offset = if self.right {
+                    right_w + RIGHT_HANDLE_W
+                } else {
+                    0.
+                };
+                root.when_some(self.btw_side_drawer(right_offset, win_w, cx), |r, d| {
+                    r.child(d)
+                })
+            })
+            .when_some(self.ro_selection_action_bar(win_w, win_h, cx), |root, bar| {
+                root.child(bar)
+            })
             .when_some(paper_menu_el, |root, menu| root.child(menu))
             .when_some(self.render_modal(window, cx), |root, modal| root.child(modal))
             .when(dragging_files, |root| {
@@ -3270,6 +3344,12 @@ fn main() {
     #[cfg(target_os = "macos")]
     let base = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
         .join("Library/Application Support");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
+        });
     let config = base.join("com.paperloom.desktop");
     let dir = fs_manager::resolve_data_dir(&config, &config);
     let db = match Database::open(&dir.join("library.db")) {

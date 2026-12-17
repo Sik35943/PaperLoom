@@ -43,12 +43,12 @@ pub(crate) struct FigureTask {
     pub(crate) _task: Task<()>,
 }
 
-fn assist_group_id(kind: &str, paper_id: i64, sub_id: u64) -> u64 {
+pub(crate) fn assist_group_id(kind: &str, paper_id: i64, sub_id: u64) -> u64 {
     let key = format!("assistant:{kind}:{paper_id}:{sub_id}");
     xxhash_rust::xxh64::xxh64(key.as_bytes(), 0x517c_c1b7_2722_0a95)
 }
 
-fn fig_group_id(paper_id: i64, fig_id: &str, kind: &str, sub_id: u64) -> u64 {
+pub(crate) fn fig_group_id(paper_id: i64, fig_id: &str, kind: &str, sub_id: u64) -> u64 {
     let key = format!("assistant:fig:{paper_id}:{fig_id}:{kind}:{sub_id}");
     xxhash_rust::xxh64::xxh64(key.as_bytes(), 0x517c_c1b7_2722_0a95)
 }
@@ -74,6 +74,10 @@ pub(super) struct Assistant {
     pub(crate) figure_thumbs_scroll: UniformListScrollHandle,
     pub(super) lookup_stream: Option<(i64, usize, String, String)>,
     pub(super) figure_streams: HashMap<(i64, String), String>,
+    pub(crate) btw_tasks: HashMap<i64, Task<()>>,
+    pub(crate) btw_streams: HashMap<i64, String>,
+    pub(crate) active_btw: Option<i64>,
+    pub(crate) btw_scroll: ScrollHandle,
     summarizing: HashMap<i64, ReadingTask>,
     summary_hidden: bool,
     cancel: HashMap<i64, Task<()>>,
@@ -93,6 +97,7 @@ impl Desktop {
             || !self.assistant.summarizing.is_empty()
             || !self.assistant.figures.is_empty()
             || !self.assistant.cancel.is_empty()
+            || !self.assistant.btw_tasks.is_empty()
     }
     pub(super) fn cancel_lookup(&mut self) {
         self.assistant.lookup = None;
@@ -354,12 +359,10 @@ impl Desktop {
                 return;
             }
         };
+        let cur_page = (r.page + 1) as i64;
         let context = r
             .chat
             .iter()
-            .rev()
-            .take(8)
-            .rev()
             .map(|m| format!("{}: {}", m.role, m.content))
             .collect::<Vec<_>>()
             .join("\n");
@@ -380,12 +383,7 @@ impl Desktop {
         cx.notify();
         let (tx, rx) = async_channel::unbounded();
         let task = cx.background_executor().spawn(async move {
-            let text = db
-                .search_paper_pages(id, &question, 6)?
-                .iter()
-                .map(|p| format!("[Page {}]\n{}", p.page_no, p.text))
-                .collect::<Vec<_>>()
-                .join("\n");
+            let text = db.build_full_paper_context(id, Some(cur_page))?;
             let prompt = format!("{text}\n对话记录：{context}\n问题：{question}");
             let answer = config
                 .stream(
@@ -429,11 +427,81 @@ impl Desktop {
         });
         self.assistant.cancel.insert(id, handle);
     }
+    pub(super) fn assistant_font_controls(
+        &self,
+        id_prefix: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let dark = self.dark;
+        let pal = theme::Palette::of(dark);
+        let sz = self.assistant_font_size;
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(pal.muted))
+                    .child("字号"),
+            )
+            .child(
+                theme::ubtn_id(
+                    cx,
+                    dark,
+                    (id_prefix, 1usize),
+                    theme::Btn::Outline,
+                    "−",
+                    |this, _, _, cx| {
+                        this.set_assistant_font_size(this.assistant_font_size - 1., cx);
+                    },
+                )
+                .h(px(22.))
+                .px(px(6.))
+                .py_0()
+                .text_size(px(12.)),
+            )
+            .child(
+                theme::ubtn_id(
+                    cx,
+                    dark,
+                    (id_prefix, 2usize),
+                    theme::Btn::Ghost,
+                    format!("{sz:.0}"),
+                    |this, _, _, cx| {
+                        this.set_assistant_font_size(DEFAULT_ASSISTANT_FONT_SIZE, cx);
+                    },
+                )
+                .h(px(22.))
+                .px(px(5.))
+                .py_0()
+                .text_size(px(11.)),
+            )
+            .child(
+                theme::ubtn_id(
+                    cx,
+                    dark,
+                    (id_prefix, 3usize),
+                    theme::Btn::Outline,
+                    "+",
+                    |this, _, _, cx| {
+                        this.set_assistant_font_size(this.assistant_font_size + 1., cx);
+                    },
+                )
+                .h(px(22.))
+                .px(px(6.))
+                .py_0()
+                .text_size(px(12.)),
+            )
+    }
+
     pub(super) fn chat_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         use theme::{Btn, Palette, input_box, section_card, ubtn, ubtn_id};
         let dark = self.dark;
         let pal = Palette::of(dark);
         let scale_factor = self.scale_factor;
+        let font_size = self.assistant_font_size;
         let ro_sel = &self.ro_selection;
         let host_focus = &self.focus;
         let clear_pdf = clear_pdf_selection(cx);
@@ -466,19 +534,20 @@ impl Desktop {
                     )
                     .child(if partial.is_empty() {
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(font_size))
                             .text_color(rgb(pal.muted))
                             .child("等待模型首段输出…")
                             .into_any_element()
                     } else {
                         div()
-                            .text_size(px(12.))
-                            .child(markdown::selectable_message(
+                            .text_size(px(font_size))
+                            .child(markdown::selectable_message_sized(
                                 ("lookup-stream-sel", id as usize),
                                 assist_group_id("lookup_stream", id, *page as u64),
                                 partial,
                                 dark,
                                 scale_factor,
+                                font_size,
                                 ro_sel.clone(),
                                 host_focus.clone(),
                                 clear_pdf.clone(),
@@ -690,13 +759,14 @@ impl Desktop {
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .child(markdown::selectable_message(
+                            .text_size(px(font_size))
+                            .child(markdown::selectable_message_sized(
                                 ("lookup-trans-sel", id as usize),
                                 assist_group_id("lookup_trans", id, page as u64),
                                 &zh,
                                 dark,
                                 scale_factor,
+                                font_size,
                                 ro_sel.clone(),
                                 host_focus.clone(),
                                 clear_pdf.clone(),
@@ -786,20 +856,21 @@ impl Desktop {
                 .gap_1()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px((font_size - 1.0).clamp(10.5, 16.)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(if is_user { pal.accent_text } else { pal.muted }))
                         .child(if is_user { "你" } else { "AI 助手" }),
                 )
                 .child(
                     div()
-                        .text_size(px(12.))
-                        .child(markdown::selectable_message(
+                        .text_size(px(font_size))
+                        .child(markdown::selectable_message_sized(
                             ("chat-msg-sel", m.id as usize),
                             assist_group_id("chat_msg", id, m.id as u64),
                             &m.content,
                             dark,
                             scale_factor,
+                            font_size,
                             ro_sel.clone(),
                             host_focus.clone(),
                             clear_pdf.clone(),
@@ -875,9 +946,109 @@ impl Desktop {
                 ));
                 card = card.child(footer);
             }
+            let msg_btws: Vec<_> = r
+                .btw_threads
+                .iter()
+                .filter(|t| t.source == "chat" && t.chat_msg_id == Some(m.id))
+                .collect();
+            if !msg_btws.is_empty() {
+                let mut btw_row = div().flex().flex_wrap().items_center().gap_1().pt_0p5();
+                for bt in msg_btws {
+                    let btid = bt.id;
+                    let brunning = self.assistant.btw_tasks.contains_key(&btid);
+                    let bturns = bt.turns().len();
+                    let active = self.assistant.active_btw == Some(btid);
+                    let preview = btw_window::preview_quote(&bt.quote, 12);
+                    let lbl = if brunning {
+                        format!("⏳ BTW · {preview}")
+                    } else if bturns > 0 {
+                        format!("💬 BTW({bturns}) · {preview}")
+                    } else {
+                        format!("💬 BTW · {preview}")
+                    };
+                    btw_row = btw_row.child(
+                        ubtn_id(
+                            cx,
+                            dark,
+                            ("chat-btw", btid as usize),
+                            if active { Btn::Primary } else { Btn::Soft },
+                            lbl,
+                            move |this, _, window, cx| {
+                                this.assistant.active_btw = Some(btid);
+                                this.assistant.btw_scroll.scroll_to_bottom();
+                                window.focus(&this.forms.btw_input.focus_handle(cx), cx);
+                                cx.notify();
+                            },
+                        )
+                        .h(px(21.))
+                        .px_1p5()
+                        .py_0()
+                        .text_size(px(10.5)),
+                    );
+                }
+                card = card.child(btw_row);
+            }
             list = list.child(card);
         }
-        let mut pane = div().flex().flex_col().flex_1().min_h_0().gap_2();
+        let btw_total = r.btw_threads.len();
+        let last_btw_id = r.btw_threads.last().map(|t| t.id);
+        let top_bar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap_1()
+            .pb_1()
+            .border_b_1()
+            .border_color(rgb(pal.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(pal.muted))
+                            .truncate()
+                            .child("AI 速读与问答"),
+                    )
+                    .when(btw_total > 0, |d| {
+                        let open = self.assistant.active_btw.is_some();
+                        d.child(
+                            ubtn_id(
+                                cx,
+                                dark,
+                                "chat-btw-toggle",
+                                if open { Btn::Primary } else { Btn::Soft },
+                                format!("💬 BTW({btw_total})"),
+                                move |this, _, window, cx| {
+                                    if this.assistant.active_btw.is_some() {
+                                        this.assistant.active_btw = None;
+                                    } else if let Some(tid) = last_btw_id {
+                                        this.assistant.active_btw = Some(tid);
+                                        this.assistant.btw_scroll.scroll_to_bottom();
+                                        window.focus(&this.forms.btw_input.focus_handle(cx), cx);
+                                    }
+                                    cx.notify();
+                                },
+                            )
+                            .h(px(20.))
+                            .px_1p5()
+                            .py_0()
+                            .text_size(px(10.5)),
+                        )
+                    }),
+            )
+            .child(self.assistant_font_controls("chat-fs", cx));
+        let mut pane = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .child(top_bar);
         if let Some(s) = self.assistant.streaming.get(&id) {
             list = list.child(
                 div()
@@ -886,19 +1057,20 @@ impl Desktop {
                     .border_1()
                     .border_color(rgb(pal.accent_border))
                     .bg(rgb(pal.subtle))
-                    .text_size(px(12.))
+                    .text_size(px(font_size))
                     .child(if s.is_empty() {
                         div()
                             .text_color(rgb(pal.muted))
                             .child("正在阅读相关段落，等待模型回复…")
                             .into_any_element()
                     } else {
-                        markdown::selectable_message(
+                        markdown::selectable_message_sized(
                             ("chat-stream-sel", id as usize),
                             assist_group_id("chat_stream", id, 0),
                             s,
                             dark,
                             scale_factor,
+                            font_size,
                             ro_sel.clone(),
                             host_focus.clone(),
                             clear_pdf.clone(),
@@ -1354,6 +1526,7 @@ impl Desktop {
             && let Some(f) = r.figures.get(ix)
         {
             let scale_factor = self.scale_factor;
+            let font_size = self.assistant_font_size;
             let ro_sel = &self.ro_selection;
             let host_focus = &self.focus;
             let clear_pdf = clear_pdf_selection(cx);
@@ -1369,21 +1542,22 @@ impl Desktop {
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(12.5))
+                        .text_size(px(font_size + 0.5))
                         .text_color(rgb(pal.text))
                         .child(format!("{} · P.{}", f.id, f.page)),
                 )
                 .when(!f.caption.is_empty(), |d| {
                     d.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px((font_size - 0.5).max(10.)))
                             .text_color(rgb(pal.text_sec))
-                            .child(markdown::selectable_message(
+                            .child(markdown::selectable_message_sized(
                                 ("fig-cap-sel", ix),
                                 fig_group_id(id, &f.id, "cap", 0),
                                 &f.caption,
                                 dark,
                                 scale_factor,
+                                (font_size - 0.5).max(10.),
                                 ro_sel.clone(),
                                 host_focus.clone(),
                                 clear_pdf.clone(),
@@ -1397,13 +1571,14 @@ impl Desktop {
                             .p_2()
                             .rounded_lg()
                             .bg(rgb(pal.accent_soft))
-                            .text_size(px(12.))
-                            .child(markdown::selectable_message(
+                            .text_size(px(font_size))
+                            .child(markdown::selectable_message_sized(
                                 ("fig-capzh-sel", ix),
                                 fig_group_id(id, &f.id, "capzh", 0),
                                 &f.caption_zh,
                                 dark,
                                 scale_factor,
+                                font_size,
                                 ro_sel.clone(),
                                 host_focus.clone(),
                                 clear_pdf.clone(),
@@ -1418,13 +1593,14 @@ impl Desktop {
                 }
                 content = content.child(
                     theme::section_card(dark)
-                        .text_size(px(12.))
-                        .child(markdown::selectable_message(
+                        .text_size(px(font_size))
+                        .child(markdown::selectable_message_sized(
                             ("fig-legacy-sel", ix),
                             fig_group_id(id, &f.id, "legacy", 0),
                             &f.ai_analysis,
                             dark,
                             scale_factor,
+                            font_size,
                             ro_sel.clone(),
                             host_focus.clone(),
                             clear_pdf.clone(),
@@ -1455,7 +1631,7 @@ impl Desktop {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px((font_size - 1.0).clamp(10.5, 16.)))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(if is_user {
                                         pal.accent_text
@@ -1474,13 +1650,14 @@ impl Desktop {
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.))
-                                    .child(markdown::selectable_message(
+                                    .text_size(px(font_size))
+                                    .child(markdown::selectable_message_sized(
                                         ("fig-turn-sel", (ix << 12) ^ ti),
                                         fig_group_id(id, &f.id, "turn", ti as u64),
                                         text,
                                         dark,
                                         scale_factor,
+                                        font_size,
                                         ro_sel.clone(),
                                         host_focus.clone(),
                                         clear_pdf.clone(),
@@ -1512,7 +1689,7 @@ impl Desktop {
             if busy || stream.is_some() {
                 let stream_text = stream.map(String::as_str).unwrap_or("");
                 let header = div()
-                    .text_size(px(10.5))
+                    .text_size(px((font_size - 1.0).clamp(10.5, 16.)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(pal.accent_text))
                     .child(if caption_busy {
@@ -1522,7 +1699,7 @@ impl Desktop {
                     });
                 let body: AnyElement = if stream_text.trim().is_empty() {
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(font_size))
                         .text_color(rgb(pal.muted))
                         .child(if caption_busy {
                             "正在翻译图注，等待模型首段输出…"
@@ -1532,13 +1709,14 @@ impl Desktop {
                         .into_any_element()
                 } else {
                     div()
-                        .text_size(px(12.))
-                        .child(markdown::selectable_message(
+                        .text_size(px(font_size))
+                        .child(markdown::selectable_message_sized(
                             ("fig-stream-sel", ix),
                             fig_group_id(id, &f.id, "stream", 0),
                             stream_text,
                             dark,
                             scale_factor,
+                            font_size,
                             ro_sel.clone(),
                             host_focus.clone(),
                             clear_pdf.clone(),
@@ -1562,42 +1740,52 @@ impl Desktop {
             )
             .flex_1()
             .min_h_0();
-            let mut detail_bar = div()
+            let detail_bar = div()
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .gap_1p5()
-                .child(theme::ubtn_id(
-                    cx,
-                    dark,
-                    "fig-back",
-                    theme::Btn::Outline,
-                    "← 返回列表",
-                    |this, _, _, cx| {
-                        this.assistant.active = None;
-                        cx.notify();
-                    },
-                ))
-                .child(theme::ubtn_id(
-                    cx,
-                    dark,
-                    "fig-popout",
-                    theme::Btn::Soft,
-                    "独立图解窗",
-                    move |this, _, _, cx| this.open_figure(ix, cx),
-                ));
-            if let Some(latex) = latest_latex {
-                detail_bar = detail_bar.child(theme::ubtn_id(
-                    cx,
-                    dark,
-                    "fig-copy-latex",
-                    theme::Btn::Outline,
-                    "复制 LaTeX",
-                    move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(latex.clone()));
-                        this.toast("已复制原始 LaTeX 公式", cx);
-                    },
-                ));
-            }
+                .justify_between()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(theme::ubtn_id(
+                            cx,
+                            dark,
+                            "fig-back",
+                            theme::Btn::Outline,
+                            "← 返回列表",
+                            |this, _, _, cx| {
+                                this.assistant.active = None;
+                                cx.notify();
+                            },
+                        ))
+                        .child(theme::ubtn_id(
+                            cx,
+                            dark,
+                            "fig-popout",
+                            theme::Btn::Soft,
+                            "独立图解窗",
+                            move |this, _, _, cx| this.open_figure(ix, cx),
+                        ))
+                        .when_some(latest_latex, |d, latex| {
+                            d.child(theme::ubtn_id(
+                                cx,
+                                dark,
+                                "fig-copy-latex",
+                                theme::Btn::Outline,
+                                "复制 LaTeX",
+                                move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(latex.clone()));
+                                    this.toast("已复制原始 LaTeX 公式", cx);
+                                },
+                            ))
+                        }),
+                )
+                .child(self.assistant_font_controls("fig-fs", cx));
             return panel
                 .child(detail_bar)
                 .child(content_box)
@@ -1941,19 +2129,14 @@ impl Desktop {
         self.status = format!("正在生成{kind}…");
         let (tx, rx) = async_channel::unbounded();
         let task = cx.background_executor().spawn(async move {
-            let pages = db.get_paper_pages(id)?;
-            let n = pages.len();
-            let context = pages.iter().enumerate()
-                .filter(|(i, _)| *i < 6 || *i + 3 >= n)
-                .map(|(_, p)| format!("[Page {}]\n{}", p.page_no, p.text))
-                .collect::<Vec<_>>().join("\n");
+            let context = db.build_full_paper_context(id, None)?;
             let prompt = if map {
                 "生成中文学术思维导图。仅输出 Markdown，使用 # 标题、## 分支、- 要点，出处用 [P.N](pl://jump?page=N) 链接。"
             } else {
                 "用简体中文概括研究背景、问题、方法、发现、局限。仅输出 JSON 对象，五个字符串字段为 background, problem, method, findings, limitations。"
             };
             let mut count = 0usize;
-            let raw = cfg.stream(prompt, &context.chars().take(55000).collect::<String>(), |part| {
+            let raw = cfg.stream(prompt, &context, |part| {
                 count += part.chars().count();
                 let _ = tx.try_send(count);
             }).await?;
@@ -2087,6 +2270,7 @@ impl Desktop {
             && !self.assistant.summary_hidden
         {
             let scale_factor = self.scale_factor;
+            let font_size = self.assistant_font_size;
             let ro_sel = &self.ro_selection;
             let host_focus = &self.focus;
             let clear_pdf = clear_pdf_selection(cx);
@@ -2099,19 +2283,20 @@ impl Desktop {
                         div()
                             .mt_1()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(12.))
+                            .text_size(px(font_size))
                             .text_color(rgb(pal.accent_text))
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .child(markdown::selectable_message(
+                            .text_size(px(font_size))
+                            .child(markdown::selectable_message_sized(
                                 ("summary-sec-sel", si),
                                 assist_group_id("summary_sec", r.item.id, si as u64),
                                 text,
                                 dark,
                                 scale_factor,
+                                font_size,
                                 ro_sel.clone(),
                                 host_focus.clone(),
                                 clear_pdf.clone(),

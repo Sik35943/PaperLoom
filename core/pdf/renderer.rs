@@ -301,6 +301,67 @@ mod platform {
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod platform;
+#[cfg(not(any(windows, target_os = "macos")))]
+mod platform {
+    use super::*;
+    use image::ImageEncoder;
+
+    pub struct Renderer(std::path::PathBuf);
+    impl Renderer {
+        pub fn open(path: &Path) -> Result<Self, String> {
+            if !path.exists() {
+                return Err(format!("找不到 PDF 文件：{}", path.display()));
+            }
+            Ok(Self(path.to_path_buf()))
+        }
+        pub fn tile(&self, no: u32, bbox: Rect, width: u32) -> Result<image::RgbaImage, String> {
+            let b = bbox.clip();
+            if b.w <= 0. || b.h <= 0. {
+                return Err("无效裁剪范围".into());
+            }
+            let aspect = load(&self.0)
+                .ok()
+                .and_then(|doc| {
+                    let (_, id) = doc.get_pages().into_iter().find(|&(n, _)| n == no)?;
+                    let [x0, y0, x1, y1] = parser::bounds(&doc, id);
+                    let w = (x1 - x0).abs();
+                    let h = (y1 - y0).abs();
+                    (w > 0. && h > 0.).then_some((h / w) as f64)
+                })
+                .unwrap_or(1.414);
+            let w = width.clamp(1, 4096);
+            let h = (w as f64 * aspect * b.h as f64 / b.w as f64)
+                .round()
+                .clamp(1., 4096.) as u32;
+            image::RgbaImage::from_raw(w, h, vec![255u8; (w as usize) * (h as usize) * 4])
+                .ok_or_else(|| "系统页面像素格式无效".into())
+        }
+        pub fn png(&self, no: u32, bbox: Rect, width: u32) -> Result<Vec<u8>, String> {
+            let data = self.tile(no, bbox, width)?;
+            let mut png = vec![];
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(
+                    data.as_raw(),
+                    data.width(),
+                    data.height(),
+                    image::ExtendedColorType::Rgba8,
+                )
+                .map_err(err)?;
+            Ok(png)
+        }
+        pub fn ocr(
+            &self,
+            _no: u32,
+            _height: f32,
+            _words: &mut Vec<Word>,
+        ) -> Result<Vec<Block>, String> {
+            Ok(vec![])
+        }
+    }
+    pub fn speak(_text: &str) -> Result<(), String> {
+        Err("当前平台暂不支持系统朗读".into())
+    }
+}
 pub use platform::{speak, Renderer};
 
 #[cfg(windows)]
@@ -315,4 +376,8 @@ pub fn ocr_available() -> bool {
 #[cfg(target_os = "macos")]
 pub fn ocr_available() -> bool {
     true
+}
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn ocr_available() -> bool {
+    false
 }

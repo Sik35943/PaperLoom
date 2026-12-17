@@ -439,21 +439,21 @@ fn pll5_cache_misses_and_refresh_preserves_figure_state_and_manual_bbox() -> Res
     parsed.ingest(&db, item.id)?;
     parsed.save_layout(&db, item.id)?;
 
-    // Current PLL6 layout loads cleanly.
+    // Current PLL7 layout loads cleanly.
     assert!(pdf::Paper::load_cached(&db, item.id)?.is_some());
 
-    // Downgrade saved layout blobs from PLL6 -> PLL5 to simulate pre-upgrade cache.
+    // Downgrade saved layout blobs from PLL7 -> PLL6 to simulate pre-upgrade cache.
     let mut layouts = db.load_page_layouts(item.id)?;
     for (_, blob) in &mut layouts {
         let mut raw = paperloom_core::util::zstd_decompress(blob).map_err(|e| e.to_string())?;
-        assert_eq!(&raw[..4], b"PLL6");
-        raw[..4].copy_from_slice(b"PLL5");
+        assert_eq!(&raw[..4], b"PLL7");
+        raw[..4].copy_from_slice(b"PLL6");
         *blob = paperloom_core::util::zstd_compress(&raw).map_err(|e| e.to_string())?;
     }
     db.save_page_layouts(item.id, &layouts)?;
     assert!(
         pdf::Paper::load_cached(&db, item.id)?.is_none(),
-        "PLL5 cache must miss so paper re-parses under PLL6"
+        "PLL6 cache must miss so paper re-parses under PLL7"
     );
 
     // Seed figure_state chat & caption_zh on fig_1, plus manual_bbox on a second figure fig_2.
@@ -791,4 +791,208 @@ fn manual_bbox_does_not_steal_shifted_id_across_pages() {
             ("fig_2".to_string(), "fig_3".to_string()),
         ]
     );
+}
+
+#[test]
+fn pdf_hyperlinks_extract_resolve_filter_and_cache_round_trip() -> Result<(), String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let file = dir.join("links.pdf");
+
+    let mut doc = Document::with_version("1.5");
+    let pages = doc.new_object_id();
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding"
+    });
+    let resources = doc.add_object(dictionary! { "Font" => dictionary! { "F" => font } });
+
+    // Pre-allocate page 2 so page 1 link annotations can reference it.
+    let page2 = doc.new_object_id();
+
+    let uri_direct = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Link",
+        "Rect" => vec![50.into(), 700.into(), 200.into(), 720.into()],
+        "A" => dictionary! {
+            "S" => "URI",
+            "URI" => Object::string_literal("https://example.org/paper")
+        }
+    });
+    let uri_relative = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Link",
+        "Rect" => vec![50.into(), 660.into(), 200.into(), 680.into()],
+        "A" => dictionary! {
+            "S" => "URI",
+            "URI" => Object::string_literal("sub/doc.html")
+        }
+    });
+    let uri_unsafe = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Link",
+        "Rect" => vec![50.into(), 620.into(), 200.into(), 640.into()],
+        "A" => dictionary! {
+            "S" => "URI",
+            "URI" => Object::string_literal("javascript:alert(1)")
+        }
+    });
+    let goto_explicit = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Link",
+        "Rect" => vec![250.into(), 700.into(), 360.into(), 720.into()],
+        "A" => dictionary! {
+            "S" => "GoTo",
+            "D" => vec![
+                Object::Reference(page2),
+                Object::Name(b"XYZ".to_vec()),
+                0.into(),
+                400.into(),
+                0.into(),
+            ]
+        }
+    });
+    let goto_named = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Link",
+        "Rect" => vec![250.into(), 660.into(), 360.into(), 680.into()],
+        "Dest" => Object::string_literal("sec.results")
+    });
+
+    let c1 = doc.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F 11 Tf 50 560 Td (See https://arxiv.org/abs/2401.00001 for details.) Tj ET".to_vec(),
+    ));
+    let page1 = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages,
+        "Resources" => resources,
+        "Contents" => c1,
+        "Annots" => vec![
+            Object::Reference(uri_direct),
+            Object::Reference(uri_relative),
+            Object::Reference(uri_unsafe),
+            Object::Reference(goto_explicit),
+            Object::Reference(goto_named),
+        ]
+    });
+
+    let c2 = doc.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F 12 Tf 50 400 Td (2. Results) Tj ET".to_vec(),
+    ));
+    doc.objects.insert(
+        page2,
+        dictionary! {
+            "Type" => "Page",
+            "Parent" => pages,
+            "Resources" => resources,
+            "Contents" => c2
+        }
+        .into(),
+    );
+
+    doc.objects.insert(
+        pages,
+        dictionary! {
+            "Type" => "Pages",
+            "Count" => 2,
+            "Kids" => vec![Object::Reference(page1), Object::Reference(page2)],
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()]
+        }
+        .into(),
+    );
+    let dests_tree = doc.add_object(dictionary! {
+        "Names" => vec![
+            Object::string_literal("sec.results"),
+            Object::Array(vec![
+                Object::Reference(page2),
+                Object::Name(b"FitH".to_vec()),
+                600.into(),
+            ]),
+        ]
+    });
+    let names = doc.add_object(dictionary! { "Dests" => dests_tree });
+    let root = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages,
+        "Names" => names,
+        "URI" => dictionary! { "Base" => Object::string_literal("https://base.example.org/root/") }
+    });
+    doc.trailer.set("Root", root);
+    doc.save(&file).unwrap();
+
+    let parsed = parser::parse(&file, false)?;
+    assert_eq!(parsed.pages.len(), 2);
+    let links = &parsed.pages[0].links;
+
+    // Unsafe javascript: URI must be rejected.
+    assert!(
+        !links.iter().any(|l| matches!(&l.target, pdf::LinkTarget::Uri(u) if u.contains("javascript"))),
+        "unsafe URI scheme must be filtered out: {links:?}"
+    );
+    // Direct external URI
+    assert!(
+        links.iter().any(|l| matches!(&l.target, pdf::LinkTarget::Uri(u) if u == "https://example.org/paper")),
+        "direct URI missing: {links:?}"
+    );
+    // Relative external URI resolved against /Catalog /URI /Base
+    assert!(
+        links.iter().any(|l| matches!(&l.target, pdf::LinkTarget::Uri(u) if u == "https://base.example.org/root/sub/doc.html")),
+        "relative URI missing: {links:?}"
+    );
+    // Explicit /GoTo XYZ -> page 2, y ≈ 0.5
+    let explicit = links.iter().find(|l| {
+        matches!(&l.target, pdf::LinkTarget::Page { page: 2, y: Some(ny) } if (*ny - 0.5).abs() < 0.05)
+    });
+    assert!(explicit.is_some(), "explicit GoTo link missing: {links:?}");
+    // Named /Dest -> page 2, y ≈ 0.25 (top=600 on 800pt page -> 1 - 600/800 = 0.25)
+    let named = links.iter().find(|l| {
+        matches!(&l.target, pdf::LinkTarget::Page { page: 2, y: Some(ny) } if (*ny - 0.25).abs() < 0.05)
+    });
+    assert!(named.is_some(), "named Dest link missing: {links:?}");
+    // Plain-text fallback URL from content stream
+    assert!(
+        links.iter().any(|l| matches!(&l.target, pdf::LinkTarget::Uri(u) if u == "https://arxiv.org/abs/2401.00001")),
+        "plain-text fallback URL missing: {links:?}"
+    );
+    // Hit test at center of direct URI (x=50..200/600 -> 0.208, y=(800-720)..(800-700)/800 -> 0.1125)
+    let hit = parsed.pages[0].hit_link(125. / 600., 90. / 800.);
+    assert_eq!(
+        hit.map(|l| &l.target),
+        Some(&pdf::LinkTarget::Uri("https://example.org/paper".into()))
+    );
+
+    // Save to PLL7 layout cache and verify lossless round-trip.
+    let db = Database::open(&dir.join("library.db"))?;
+    let (item, _) = db.create_or_get_paper_by_hash("links_test", "Links Paper", None)?;
+    parsed.ingest(&db, item.id)?;
+    parsed.save_layout(&db, item.id)?;
+    let cached = pdf::Paper::load_cached(&db, item.id)?
+        .expect("PLL7 layout cache should load cleanly");
+    assert_eq!(cached.pages[0].links.len(), parsed.pages[0].links.len());
+    for (orig, loaded) in parsed.pages[0].links.iter().zip(cached.pages[0].links.iter()) {
+        match (&orig.target, &loaded.target) {
+            (pdf::LinkTarget::Uri(a), pdf::LinkTarget::Uri(b)) => assert_eq!(a, b),
+            (
+                pdf::LinkTarget::Page { page: p1, y: y1 },
+                pdf::LinkTarget::Page { page: p2, y: y2 },
+            ) => {
+                assert_eq!(p1, p2);
+                match (y1, y2) {
+                    (Some(a), Some(b)) => assert!((a - b).abs() < 1e-4, "{a} vs {b}"),
+                    (None, None) => {}
+                    _ => panic!("mismatched y: {y1:?} vs {y2:?}"),
+                }
+            }
+            _ => panic!("mismatched target: {:?} vs {:?}", orig.target, loaded.target),
+        }
+        assert!((orig.bbox.x - loaded.bbox.x).abs() < 1e-4);
+        assert!((orig.bbox.y - loaded.bbox.y).abs() < 1e-4);
+        assert!((orig.bbox.w - loaded.bbox.w).abs() < 1e-4);
+        assert!((orig.bbox.h - loaded.bbox.h).abs() < 1e-4);
+    }
+    Ok(())
 }

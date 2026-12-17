@@ -202,22 +202,29 @@ impl Database {
         limit: usize,
     ) -> Result<Vec<PaperPage>, String> {
         let conn = self.reader()?;
-        let expr = terms(query).take(16).collect::<Vec<_>>().join(" OR ");
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let all_pages = pages(&conn, paper_id, -1)?;
+        let total = all_pages.iter().map(|p| p.page_no).max().unwrap_or(0);
         let mut hits = Vec::new();
-        if !expr.is_empty() {
+        for pg in extract_explicit_pages(query, total) {
+            if hits.len() >= limit {
+                break;
+            }
+            if let Some(found) = all_pages.iter().find(|p| p.page_no == pg) {
+                hits.push(found.clone());
+            }
+        }
+        let expr = qa_fts_terms(query).join(" OR ");
+        if !expr.is_empty() && hits.len() < limit {
             let mut stmt=conn.prepare_cached("SELECT paper_id,page_no,text_zstd FROM paper_pages WHERE id IN (
                 SELECT pp.id FROM paper_pages_fts JOIN paper_pages pp ON pp.id=paper_pages_fts.rowid
                 WHERE paper_pages_fts MATCH ?1 AND pp.paper_id=?2 AND pp.page_no>0 ORDER BY rank LIMIT ?3) ORDER BY page_no").map_err(err)?;
-            hits = stmt
+            let matched = stmt
                 .query_map(params![expr, paper_id, limit_i64], read_page)
                 .map_err(err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(err)?;
-        }
-        if hits.len() < limit {
-            let extra = pages(&conn, paper_id, limit_i64)?;
-            for p in extra {
+            for p in matched {
                 if hits.len() >= limit {
                     break;
                 }
@@ -225,8 +232,393 @@ impl Database {
                     hits.push(p);
                 }
             }
-            hits.sort_by_key(|p| p.page_no);
         }
+        if hits.len() < limit {
+            for p in all_pages {
+                if hits.len() >= limit {
+                    break;
+                }
+                if !hits.iter().any(|h| h.page_no == p.page_no) {
+                    hits.push(p);
+                }
+            }
+        }
+        hits.sort_by_key(|p| p.page_no);
         Ok(hits)
     }
+
+    /// Build complete full-paper context across every page without page or character caps.
+    pub fn build_full_paper_context(
+        &self,
+        paper_id: i64,
+        current_page: Option<i64>,
+    ) -> Result<String, String> {
+        let conn = self.reader()?;
+        let all = pages(&conn, paper_id, -1)?;
+        if all.is_empty() {
+            return Ok(String::new());
+        }
+        let total = all.len();
+        let max_page = all.iter().map(|p| p.page_no).max().unwrap_or(total as i64);
+        let cur_hint = current_page
+            .filter(|&p| p >= 1 && p <= max_page)
+            .map(|p| format!("；用户当前正在阅读第 {p} 页"))
+            .unwrap_or_default();
+        let mut out = format!("【全文共 {total} 页（已提供完整全文）{cur_hint}】\n");
+        for p in &all {
+            out.push_str(&format!("[Page {}]\n{}\n", p.page_no, p.text));
+        }
+        Ok(out)
+    }
+}
+
+fn arabic_to_zh_num(n: u32) -> Option<&'static str> {
+    match n {
+        1 => Some("一"),
+        2 => Some("二"),
+        3 => Some("三"),
+        4 => Some("四"),
+        5 => Some("五"),
+        6 => Some("六"),
+        7 => Some("七"),
+        8 => Some("八"),
+        9 => Some("九"),
+        10 => Some("十"),
+        11 => Some("十一"),
+        12 => Some("十二"),
+        13 => Some("十三"),
+        14 => Some("十四"),
+        15 => Some("十五"),
+        16 => Some("十六"),
+        17 => Some("十七"),
+        18 => Some("十八"),
+        19 => Some("十九"),
+        20 => Some("二十"),
+        _ => None,
+    }
+}
+
+fn parse_zh_num(s: &str) -> Option<i64> {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.is_empty() || chars.len() > 3 {
+        return None;
+    }
+    let digit = |c: char| -> Option<i64> {
+        match c {
+            '零' | '〇' => Some(0),
+            '一' => Some(1),
+            '二' | '两' => Some(2),
+            '三' => Some(3),
+            '四' => Some(4),
+            '五' => Some(5),
+            '六' => Some(6),
+            '七' => Some(7),
+            '八' => Some(8),
+            '九' => Some(9),
+            _ => None,
+        }
+    };
+    if chars == ['十'] {
+        return Some(10);
+    }
+    if chars.len() == 1 {
+        return digit(chars[0]);
+    }
+    if chars.len() == 2 && chars[0] == '十' {
+        return digit(chars[1]).map(|d| 10 + d);
+    }
+    if chars.len() == 2 && chars[1] == '十' {
+        return digit(chars[0]).map(|d| d * 10);
+    }
+    if chars.len() == 3 && chars[1] == '十' {
+        return Some(digit(chars[0])? * 10 + digit(chars[2])?);
+    }
+    None
+}
+
+fn is_cjk_stopword(s: &str) -> bool {
+    matches!(
+        s,
+        "的" | "了" | "吗" | "呢" | "啊" | "吧" | "哦" | "是" | "在" | "有" | "和" | "与"
+            | "对" | "把" | "被" | "让" | "给" | "将" | "这" | "那" | "它" | "他" | "她"
+            | "我" | "你" | "请" | "帮" | "问" | "讲" | "说" | "看" | "做" | "用"
+            | "讲讲" | "说说" | "聊聊" | "看看" | "帮我" | "请问" | "一下" | "什么"
+            | "怎么" | "如何" | "为何" | "为什" | "介绍" | "解释" | "说明" | "总结"
+            | "概括" | "分析" | "详细" | "具体" | "可以" | "能否" | "这篇"
+            | "这个" | "那个" | "这些" | "那些" | "里面" | "内容" | "部分" | "问题"
+    )
+}
+
+fn is_ascii_stopword(s: &str) -> bool {
+    matches!(
+        s,
+        "the" | "and" | "for" | "that" | "this" | "with" | "from" | "what" | "how" | "why"
+            | "are" | "was" | "were" | "have" | "has" | "about" | "into" | "does" | "did"
+            | "can" | "could" | "would" | "should" | "tell" | "explain" | "please" | "paper"
+            | "page" | "pages" | "section"
+    )
+}
+
+/// Extract natural-language FTS5 OR terms (CJK bigrams, ASCII words, and Arabic<->Chinese
+/// numeral variants) so full Chinese/English questions rank relevant pages instead of
+/// failing exact-phrase matching and falling back to page 1.
+fn qa_fts_terms(query: &str) -> Vec<String> {
+    let chars: Vec<char> = query.chars().collect();
+    let mut terms = Vec::<String>::new();
+    let mut fallback = Vec::<String>::new();
+    let push_unique = |dst: &mut Vec<String>, item: String| {
+        if !dst.contains(&item) {
+            dst.push(item);
+        }
+    };
+
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if cjk(c) {
+            let start = i;
+            while i < chars.len() && cjk(chars[i]) {
+                i += 1;
+            }
+            let run = &chars[start..i];
+            if run.len() == 1 {
+                let s: String = run.iter().collect();
+                push_unique(&mut fallback, format!("\"{s}\""));
+                if !is_cjk_stopword(&s) {
+                    push_unique(&mut terms, format!("\"{s}\""));
+                }
+                if let Some(num) = parse_zh_num(&s) {
+                    push_unique(&mut terms, format!("\"{num}\""));
+                }
+            } else {
+                // Emit 2-char CJK bigrams to match tokens() index entries.
+                for w in run.windows(2) {
+                    let bg: String = w.iter().collect();
+                    push_unique(&mut fallback, format!("\"{bg}\""));
+                    if !is_cjk_stopword(&bg) {
+                        push_unique(&mut terms, format!("\"{bg}\""));
+                    }
+                }
+                // Trailing Chinese numeral (e.g. "论文二") -> also emit Arabic digit "2".
+                if let Some(&last) = run.last() {
+                    if let Some(num) = parse_zh_num(&last.to_string()) {
+                        push_unique(&mut terms, format!("\"{num}\""));
+                    }
+                }
+            }
+            // CJK immediately followed by Arabic digits (e.g. "论文2") -> emit Chinese numeral
+            // and adjacent CJK+numeral bigram (e.g. "文二") so "论文2" matches "论文二".
+            if i < chars.len() && chars[i].is_ascii_digit() {
+                let d_start = i;
+                let mut d_end = i;
+                while d_end < chars.len() && chars[d_end].is_ascii_digit() {
+                    d_end += 1;
+                }
+                let num_str: String = chars[d_start..d_end].iter().collect();
+                if let Ok(n) = num_str.parse::<u32>() {
+                    if let Some(zh) = arabic_to_zh_num(n) {
+                        push_unique(&mut terms, format!("\"{zh}\""));
+                        if let (Some(&prev_c), Some(first_zh)) = (run.last(), zh.chars().next()) {
+                            let cross = format!("{prev_c}{first_zh}");
+                            if !is_cjk_stopword(&cross) {
+                                push_unique(&mut terms, format!("\"{cross}\""));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if c.is_ascii_alphanumeric() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let lower = word.to_ascii_lowercase();
+            let is_digits = lower.bytes().all(|b| b.is_ascii_digit());
+            if is_digits {
+                push_unique(&mut fallback, format!("\"{lower}\""));
+                push_unique(&mut terms, format!("\"{lower}\""));
+                if let Ok(n) = lower.parse::<u32>() {
+                    if let Some(zh) = arabic_to_zh_num(n) {
+                        push_unique(&mut terms, format!("\"{zh}\""));
+                    }
+                }
+            } else if lower.len() >= 2 {
+                push_unique(&mut fallback, format!("\"{lower}\"*"));
+                if !is_ascii_stopword(&lower) {
+                    push_unique(&mut terms, format!("\"{lower}\"*"));
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    if terms.is_empty() {
+        fallback.truncate(24);
+        fallback
+    } else {
+        terms.truncate(24);
+        terms
+    }
+}
+
+/// Extract explicitly mentioned 1-based page numbers from questions such as
+/// "第8页", "第8-12页", "第八页", "P.8", or "page 8-10".
+fn extract_explicit_pages(query: &str, max_page: i64) -> Vec<i64> {
+    if max_page <= 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut push_range = |a: i64, b: i64| {
+        let lo = a.min(b).clamp(1, max_page);
+        let hi = a.max(b).clamp(1, max_page).min(lo + 11);
+        for p in lo..=hi {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    };
+
+    let chars: Vec<char> = query.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    while i < n {
+        // Pattern 1: 第 <num|zh_num> [(-|~|到|至) <num>] 页
+        if chars[i] == '第' {
+            let mut j = i + 1;
+            while j < n && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let num_start = j;
+            while j < n && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            let first = if j > num_start {
+                chars[num_start..j]
+                    .iter()
+                    .collect::<String>()
+                    .parse::<i64>()
+                    .ok()
+            } else {
+                let z_start = j;
+                while j < n
+                    && matches!(
+                        chars[j],
+                        '零' | '〇'
+                            | '一'
+                            | '二'
+                            | '两'
+                            | '三'
+                            | '四'
+                            | '五'
+                            | '六'
+                            | '七'
+                            | '八'
+                            | '九'
+                            | '十'
+                    )
+                {
+                    j += 1;
+                }
+                if j > z_start {
+                    let zs: String = chars[z_start..j].iter().collect();
+                    parse_zh_num(&zs)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = first {
+                while j < n && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                let mut b = a;
+                if j < n && matches!(chars[j], '-' | '~' | '—' | '–' | '到' | '至') {
+                    j += 1;
+                    while j < n && chars[j].is_whitespace() {
+                        j += 1;
+                    }
+                    let b_start = j;
+                    while j < n && chars[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j > b_start {
+                        if let Ok(parsed_b) =
+                            chars[b_start..j].iter().collect::<String>().parse::<i64>()
+                        {
+                            b = parsed_b;
+                        }
+                    }
+                    while j < n && chars[j].is_whitespace() {
+                        j += 1;
+                    }
+                }
+                if j < n && chars[j] == '页' {
+                    push_range(a, b);
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        // Pattern 2: P.8 / p8 / page 8 / pages 8-10
+        if (chars[i] == 'p' || chars[i] == 'P')
+            && (i == 0 || !chars[i - 1].is_ascii_alphanumeric())
+        {
+            let rest: String = chars[i..n.min(i + 8)].iter().collect();
+            let rest_lower = rest.to_ascii_lowercase();
+            let advance = if rest_lower.starts_with("pages") {
+                Some(5)
+            } else if rest_lower.starts_with("page") {
+                Some(4)
+            } else if rest_lower.starts_with("p.") {
+                Some(2)
+            } else if i + 1 < n && chars[i + 1].is_ascii_digit() {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(adv) = advance {
+                let mut j = i + adv;
+                while j < n && (chars[j].is_whitespace() || chars[j] == '.') {
+                    j += 1;
+                }
+                let a_start = j;
+                while j < n && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > a_start {
+                    if let Ok(a) = chars[a_start..j].iter().collect::<String>().parse::<i64>() {
+                        let mut b = a;
+                        let mut k = j;
+                        while k < n && chars[k].is_whitespace() {
+                            k += 1;
+                        }
+                        if k < n && matches!(chars[k], '-' | '~' | '—' | '–') {
+                            k += 1;
+                            while k < n && chars[k].is_whitespace() {
+                                k += 1;
+                            }
+                            let b_start = k;
+                            while k < n && chars[k].is_ascii_digit() {
+                                k += 1;
+                            }
+                            if k > b_start {
+                                if let Ok(parsed_b) =
+                                    chars[b_start..k].iter().collect::<String>().parse::<i64>()
+                                {
+                                    b = parsed_b;
+                                    j = k;
+                                }
+                            }
+                        }
+                        push_range(a, b);
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
 }

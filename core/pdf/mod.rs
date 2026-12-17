@@ -234,6 +234,18 @@ fn legacy_figures_keep_saved_answers_and_allow_null_chat() {
     assert!(figures[0].ai_chat.is_empty());
     assert_eq!(figures[1].ai_chat[0]["content"], "已解读");
 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum LinkTarget {
+    Uri(String),
+    Page { page: u32, y: Option<f32> },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PdfLink {
+    pub bbox: Rect,
+    pub target: LinkTarget,
+}
+
 #[derive(Debug, Clone)]
 pub struct Word {
     pub(crate) suffix: Option<char>,
@@ -253,8 +265,15 @@ pub struct Page {
     pub height: f32,
     pub blocks: Vec<Block>,
     pub figures: Vec<Figure>,
+    pub links: Vec<PdfLink>,
 }
 impl Page {
+    pub fn hit_link(&self, u: f32, v: f32) -> Option<&PdfLink> {
+        self.links
+            .iter()
+            .filter(|l| l.bbox.contains(u, v))
+            .min_by(|a, b| (a.bbox.w * a.bbox.h).total_cmp(&(b.bbox.w * b.bbox.h)))
+    }
     pub fn text_runs(&self) -> &[Block] {
         if self.runs.is_empty() {
             &self.blocks

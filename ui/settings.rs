@@ -75,6 +75,7 @@ pub struct Forms {
     term_rows: Option<TermRows>,
     pub question: Entity<TextInput>,
     pub follow_up: Entity<TextInput>,
+    pub btw_input: Entity<TextInput>,
     pub comment: Entity<TextInput>,
     pub template: Entity<TextInput>,
     pub folder: Entity<TextInput>,
@@ -155,6 +156,7 @@ impl Forms {
             term_rows: None,
             question: input("输入问题，回车发送…"),
             follow_up: input("输入图表追问…"),
+            btw_input: input("基于划选内容继续 BTW 追问，回车发送…"),
             comment: input("编辑批注内容…"),
             template: input("自定义模板名称…"),
             folder: input("输入文件夹名称…"),
@@ -218,6 +220,7 @@ impl Forms {
         for input in [
             &self.question,
             &self.follow_up,
+            &self.btw_input,
             &self.comment,
             &self.template,
             &self.folder,

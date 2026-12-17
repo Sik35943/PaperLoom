@@ -1634,9 +1634,11 @@ fn render_math_box(
     compact: bool,
     dark: bool,
     scale_factor: f32,
+    font_size: f32,
     cx: Option<&mut App>,
 ) -> AnyElement {
     let pal = Palette::of(dark);
+    let ratio = (font_size / 12.0).clamp(0.75, 2.2);
     let math_fg = if dark {
         MATH_COLOR_DARK
     } else {
@@ -1662,22 +1664,23 @@ fn render_math_box(
             .gap_1()
             .child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(font_size + 0.5))
                     .text_color(rgb(math_fg))
                     .child(preview),
             )
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px((font_size * 0.85).clamp(10., 15.)))
                     .text_color(rgb(pal.muted))
                     .child("公式生成中…"),
             )
             .into_any_element();
     }
 
+    let raster_scale = scale_factor * ratio;
     let state = match cx {
-        Some(app) => math_render::request_math_image(latex, dark, scale_factor, app),
-        None => math_render::peek_math_image(latex, dark, scale_factor)
+        Some(app) => math_render::request_math_image(latex, dark, raster_scale, app),
+        None => math_render::peek_math_image(latex, dark, raster_scale)
             .unwrap_or(MathRenderState::Pending),
     };
 
@@ -1687,7 +1690,7 @@ fn render_math_box(
             width_px,
             height_px,
         } => {
-            let max_scale = if compact { 0.88 } else { 1.0 };
+            let max_scale = if compact { 0.88 } else { 1.0 } * ratio;
             let w = (width_px * max_scale).max(8.0);
             let h = (height_px * max_scale).max(8.0);
             if compact {
@@ -1728,7 +1731,7 @@ fn render_math_box(
                     .py_0p5()
                     .rounded_md()
                     .bg(rgb(pal.subtle))
-                    .text_size(px(12.))
+                    .text_size(px(font_size))
                     .text_color(rgb(math_fg))
                     .child(shown)
                     .into_any_element()
@@ -1743,7 +1746,7 @@ fn render_math_box(
                     .border_1()
                     .border_color(rgb(pal.border))
                     .bg(rgb(pal.subtle))
-                    .text_size(px(12.5))
+                    .text_size(px(font_size + 0.5))
                     .text_color(rgb(math_fg))
                     .child(shown)
                     .into_any_element()
@@ -1752,23 +1755,26 @@ fn render_math_box(
     }
 }
 
-fn estimate_cell_width(cell: &str) -> f32 {
+fn estimate_cell_width(cell: &str, ratio: f32) -> f32 {
     let mut w = 24.0f32;
     for ch in cell.chars() {
-        w += if ch.is_ascii() { 7.5 } else { 13.0 };
+        w += if ch.is_ascii() { 7.5 } else { 13.0 } * ratio;
     }
-    w.clamp(68.0, 260.0)
+    w.clamp(68.0 * ratio, 280.0 * ratio.min(1.5))
 }
 
 fn render_blocks_inner(
     blocks: &[MdBlock],
     dark: bool,
     scale_factor: f32,
+    font_size: f32,
     id_salt: u64,
     sel: &mut Option<SelectCtx>,
     cx: &mut Option<&mut App>,
 ) -> AnyElement {
     let pal = Palette::of(dark);
+    let ratio = (font_size / 12.0).clamp(0.75, 2.2);
+    let body_lh = font_size * 1.55;
     let mut col = div().flex().flex_col().gap_2().w_full().min_w_0();
 
     for (bix, block) in blocks.iter().enumerate() {
@@ -1776,10 +1782,10 @@ fn render_blocks_inner(
         match block {
             MdBlock::Heading { level, text } => {
                 let sz = match level {
-                    1 => 17.0,
-                    2 => 15.5,
-                    3 => 14.0,
-                    _ => 13.0,
+                    1 => font_size * 1.42,
+                    2 => font_size * 1.28,
+                    3 => font_size * 1.15,
+                    _ => font_size * 1.08,
                 };
                 let styled = inline_with_weight(text, FontWeight::BOLD, dark);
                 let el = emit_text_el(styled, "\n", sel, dark);
@@ -1797,7 +1803,14 @@ fn render_blocks_inner(
             MdBlock::Paragraph { text } => {
                 let styled = inline(text, dark);
                 let el = emit_text_el(styled, "\n", sel, dark);
-                col = col.child(div().w_full().min_w_0().child(el));
+                col = col.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(font_size))
+                        .line_height(px(body_lh))
+                        .child(el),
+                );
             }
             MdBlock::CodeBlock { lang, code } => {
                 let mut card = div()
@@ -1816,7 +1829,7 @@ fn render_blocks_inner(
                             .py_1()
                             .border_b_1()
                             .border_color(rgb(pal.border))
-                            .text_size(px(10.5))
+                            .text_size(px((font_size * 0.88).clamp(9.5, 16.)))
                             .text_color(rgb(pal.muted))
                             .child(lang.clone()),
                     );
@@ -1824,6 +1837,7 @@ fn render_blocks_inner(
                 let code_styled = StyledText::new(code.clone());
                 let code_el = emit_text_el(code_styled, "\n", sel, dark);
                 let font_name = if cfg!(windows) { "Consolas" } else { "Menlo" };
+                let code_sz = (font_size - 0.5).max(9.5);
                 card = card.child(
                     div()
                         .id(("md-code", block_id_seed as usize))
@@ -1832,8 +1846,8 @@ fn render_blocks_inner(
                         .px_2p5()
                         .py_2()
                         .font_family(font_name)
-                        .text_size(px(12.))
-                        .line_height(px(18.))
+                        .text_size(px(code_sz))
+                        .line_height(px(code_sz * 1.5))
                         .whitespace_nowrap()
                         .text_color(rgb(pal.text))
                         .child(code_el),
@@ -1848,6 +1862,7 @@ fn render_blocks_inner(
                     false,
                     dark,
                     scale_factor,
+                    font_size,
                     cx.as_deref_mut(),
                 );
                 let el = emit_formula_el(latex, "\n", card, sel, dark);
@@ -1861,6 +1876,7 @@ fn render_blocks_inner(
                     inner,
                     dark,
                     scale_factor,
+                    font_size,
                     block_id_seed.wrapping_add(17),
                     sel,
                     cx,
@@ -1885,6 +1901,7 @@ fn render_blocks_inner(
                         &item.blocks,
                         dark,
                         scale_factor,
+                        font_size,
                         block_id_seed
                             .wrapping_mul(31)
                             .wrapping_add(iix as u64 + 1),
@@ -1901,8 +1918,9 @@ fn render_blocks_inner(
                             .child(
                                 div()
                                     .flex_none()
-                                    .min_w(px(16.))
-                                    .text_size(px(12.))
+                                    .min_w(px(16. * ratio))
+                                    .text_size(px(font_size))
+                                    .line_height(px(body_lh))
                                     .text_color(rgb(pal.muted))
                                     .child(item.marker.clone()),
                             )
@@ -1917,14 +1935,14 @@ fn render_blocks_inner(
                 rows,
             } => {
                 let cols = headers.len().max(1);
-                let mut col_widths = vec![80.0f32; cols];
+                let mut col_widths = vec![80.0 * ratio; cols];
                 for (c, h) in headers.iter().enumerate() {
-                    col_widths[c] = col_widths[c].max(estimate_cell_width(h));
+                    col_widths[c] = col_widths[c].max(estimate_cell_width(h, ratio));
                 }
                 for row in rows {
                     for (c, cell) in row.iter().enumerate() {
                         if c < cols {
-                            col_widths[c] = col_widths[c].max(estimate_cell_width(cell));
+                            col_widths[c] = col_widths[c].max(estimate_cell_width(cell, ratio));
                         }
                     }
                 }
@@ -1951,7 +1969,8 @@ fn render_blocks_inner(
                             .flex_shrink_0()
                             .px_2()
                             .py_1p5()
-                            .text_size(px(12.))
+                            .text_size(px(font_size))
+                            .line_height(px(body_lh))
                             .text_color(rgb(pal.text));
                         if c + 1 < cols {
                             cell_box = cell_box.border_r_1().border_color(rgb(pal.border));
@@ -2008,6 +2027,7 @@ fn render_blocks_inner(
                                             true,
                                             dark,
                                             scale_factor,
+                                            font_size,
                                             cx.as_deref_mut(),
                                         );
                                         flex_cell = flex_cell.child(emit_formula_el(
@@ -2058,14 +2078,14 @@ pub fn render_blocks(
 ) -> AnyElement {
     let mut sel = None;
     let mut cx_opt = Some(cx);
-    render_blocks_inner(blocks, dark, scale_factor, 1, &mut sel, &mut cx_opt)
+    render_blocks_inner(blocks, dark, scale_factor, 12.0, 1, &mut sel, &mut cx_opt)
 }
 
 pub fn message(raw: &str, dark: bool) -> AnyElement {
     let blocks = parse_blocks(raw);
     let mut sel = None;
     let mut cx_opt = None;
-    render_blocks_inner(&blocks, dark, 1.0, 1, &mut sel, &mut cx_opt)
+    render_blocks_inner(&blocks, dark, 1.0, 12.0, 1, &mut sel, &mut cx_opt)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2080,6 +2100,33 @@ pub fn selectable_message(
     on_select_start: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
     cx: &mut App,
 ) -> AnyElement {
+    selectable_message_sized(
+        id,
+        group_id,
+        raw,
+        dark,
+        scale_factor,
+        12.0,
+        ctrl,
+        host_focus,
+        on_select_start,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn selectable_message_sized(
+    id: impl Into<ElementId>,
+    group_id: u64,
+    raw: &str,
+    dark: bool,
+    scale_factor: f32,
+    font_size: f32,
+    ctrl: SelectionController,
+    host_focus: FocusHandle,
+    on_select_start: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    cx: &mut App,
+) -> AnyElement {
     let blocks = parse_blocks(raw);
     let mut sel = Some(SelectCtx {
         group_id,
@@ -2087,7 +2134,15 @@ pub fn selectable_message(
         ctrl: ctrl.clone(),
     });
     let mut cx_opt = Some(cx);
-    let body = render_blocks_inner(&blocks, dark, scale_factor, group_id, &mut sel, &mut cx_opt);
+    let body = render_blocks_inner(
+        &blocks,
+        dark,
+        scale_factor,
+        font_size,
+        group_id,
+        &mut sel,
+        &mut cx_opt,
+    );
     super::selectable_text::selectable_group(id, group_id, ctrl, host_focus, on_select_start, body)
 }
 

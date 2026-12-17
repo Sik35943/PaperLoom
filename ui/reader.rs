@@ -63,6 +63,7 @@ pub struct Reader {
     pub note: String,
     pub summary: Option<serde_json::Value>,
     pub chat: Vec<ChatMessage>,
+    pub btw_threads: Vec<paperloom_core::db::BtwThread>,
     pub annotations: Annotations,
     pub target: Option<Rect>,
     pub tiles: HashMap<Tile, Arc<RenderImage>>,
@@ -86,6 +87,7 @@ pub struct Reader {
     pub vertical: bool,
     pub(super) independent: Option<(usize, f32, f32)>,
     pub saved: usize,
+    pub jump_history: Vec<(usize, f32, f32)>,
 }
 impl Reader {
     pub fn load(
@@ -141,6 +143,7 @@ impl Reader {
         let page = (item.last_page.max(1) as usize - 1).min(doc.pages.len() - 1);
         let note = db.get_note(id)?.content;
         let chat = db.list_chat_messages(id)?;
+        let btw_threads = db.list_btw_threads(id)?;
         let annotations = Annotations::load(&db, id)?;
         let detail = db.metadata(id)?.ok_or("文献已删除")?;
         let figures = pdf::Figure::from_metadata(&detail.figures_json);
@@ -157,6 +160,7 @@ impl Reader {
             note,
             summary,
             chat,
+            btw_threads,
             annotations,
             target: None,
             figures,
@@ -177,6 +181,7 @@ impl Reader {
             vertical: false,
             independent: None,
             saved: page,
+            jump_history: Vec::new(),
         })
     }
     fn text_page(&self, no: u32, translated: bool) -> Option<&pdf::Page> {
@@ -202,6 +207,32 @@ impl Reader {
             self.overlays.0.remove(&batch[0].page);
         }
         self.overlays.extend(&self.doc, batch);
+    }
+    pub fn push_jump_history(&mut self) {
+        let entry = (self.page, self.scroll, self.x);
+        if self.jump_history.last().copied() != Some(entry) {
+            if self.jump_history.len() >= 32 {
+                self.jump_history.remove(0);
+            }
+            self.jump_history.push(entry);
+        }
+    }
+    pub fn jump_back(&mut self) -> Option<usize> {
+        let (page, scroll, x) = self.jump_history.pop()?;
+        let max_page = self
+            .doc
+            .pages
+            .len()
+            .saturating_sub(1 + usize::from(self.spread));
+        self.page = page.min(max_page);
+        self.scroll = scroll;
+        self.x = x;
+        if self.independent.is_some() {
+            self.independent = Some((self.page, self.scroll, self.x));
+        }
+        self.selection = None;
+        self.target = None;
+        Some(self.page + 1)
     }
     pub fn jump(&mut self, no: usize) {
         self.page = no
@@ -250,7 +281,60 @@ fn math_frame(
     let data = renderer.tile(page, source, width)?;
     Ok(Arc::new(RenderImage::new(vec![image::Frame::new(data)])))
 }
+fn link_occluded_by_overlay(r: &Reader, no: u32, translated: bool, bbox: Rect) -> bool {
+    if !translated || r.legacy.is_some() {
+        return false;
+    }
+    let cx = bbox.x + bbox.w * 0.5;
+    let cy = bbox.y + bbox.h * 0.5;
+    r.overlays
+        .page(no)
+        .iter()
+        .any(|b| !b.layout.overflow && b.source.rect.contains(cx, cy))
+}
+
 impl Desktop {
+    pub(super) fn activate_pdf_link(
+        &mut self,
+        target: &pdf::LinkTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.hover_link = None;
+        match target {
+            pdf::LinkTarget::Uri(url) => {
+                cx.open_url(url);
+                self.toast(format!("正在打开链接：{url}"), cx);
+            }
+            pdf::LinkTarget::Page { page, y } => {
+                if let Some(r) = &mut self.reader {
+                    let target_page = (*page as usize).clamp(1, r.doc.pages.len().max(1));
+                    r.push_jump_history();
+                    r.jump(target_page);
+                    if let Some(ny) = *y {
+                        r.target = Some(Rect {
+                            x: 0.,
+                            y: ny,
+                            w: 1.,
+                            h: 0.04,
+                        });
+                    }
+                    self.status =
+                        format!("已跳转至第 {target_page} 页（点「← 返回」或 Alt+← 回到原位）");
+                }
+            }
+        }
+    }
+
+    pub(super) fn jump_back(&mut self, cx: &mut Context<Self>) {
+        if let Some(r) = &mut self.reader
+            && let Some(page) = r.jump_back()
+        {
+            self.hover_link = None;
+            self.status = format!("已返回第 {page} 页");
+            cx.notify();
+        }
+    }
+
     fn schedule(&mut self, visible: HashMap<Tile, (Rect, u32)>, cx: &mut Context<Self>) {
         let Some(r) = &mut self.reader else {
             return;
@@ -792,6 +876,46 @@ impl Desktop {
                         }
                     }
                 }
+                if !self.gesture.crop && !self.gesture.hand {
+                    for (li, link) in p.links.iter().enumerate() {
+                        let lbox = link.bbox;
+                        if lbox.bottom() * h + y < 0. || lbox.y * h + y > vh {
+                            continue;
+                        }
+                        if link_occluded_by_overlay(r, no, translated, lbox) {
+                            continue;
+                        }
+                        let hint = match &link.target {
+                            pdf::LinkTarget::Uri(u) => format!("打开链接：{u}"),
+                            pdf::LinkTarget::Page { page, .. } => format!("跳转至第 {page} 页"),
+                        };
+                        let hint_clear = hint.clone();
+                        sheet = sheet.child(
+                            region(lbox, width, h)
+                                .id(("pdflink", (pane_ix << 24) ^ ((no as usize) << 12) ^ li))
+                                .cursor_pointer()
+                                .rounded_xs()
+                                .hover(|s| {
+                                    s.bg(rgba(0x4f46e522))
+                                        .border_b_1()
+                                        .border_color(rgba(0x4f46e599))
+                                })
+                                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                    if *hovered {
+                                        if this.hover_link.as_deref() != Some(hint.as_str()) {
+                                            this.hover_link = Some(hint.clone());
+                                            cx.notify();
+                                        }
+                                    } else if this.hover_link.as_deref()
+                                        == Some(hint_clear.as_str())
+                                    {
+                                        this.hover_link = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        );
+                    }
+                }
                 for mark in r.annotations.page(no, translated) {
                     let aid = mark.data.id;
                     for (ri, &bbox) in mark.rects.iter().enumerate() {
@@ -851,6 +975,7 @@ impl Desktop {
                 }
                 if translated && r.legacy.is_none() && !r.overlays.page(no).is_empty() {
                     let b_down = bounds.clone();
+                    let b_up = bounds.clone();
                     let layout_runs = r
                         .overlays
                         .page(no)
@@ -880,10 +1005,45 @@ impl Desktop {
                             ) {
                                 this.gesture.translation = Some(drag);
                                 this.gesture.press_pos = Some(e.position);
+                            } else {
+                                this.gesture.press_pos = Some(e.position);
+                                this.gesture.dragged = false;
                             }
                             window.focus(&this.focus, cx);
                             cx.notify();
                         },
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &MouseUpEvent, window, cx| {
+                            if this.gesture.translation.is_some()
+                                || this.gesture.crop
+                                || this.gesture.hand
+                                || this.gesture.dragged
+                                || this.gesture.append
+                                || e.click_count != 1
+                            {
+                                return;
+                            }
+                            let Some(press) = this.gesture.press_pos.take() else {
+                                return;
+                            };
+                            if (e.position - press).magnitude() >= 4. {
+                                return;
+                            }
+                            let (u, v) = b_up.get().normalized(e.position);
+                            let hit_target = this.reader.as_ref().and_then(|r| {
+                                let p = r.doc.pages.get(no.saturating_sub(1) as usize)?;
+                                let link = p.hit_link(u, v)?;
+                                (!link_occluded_by_overlay(r, no, true, link.bbox))
+                                    .then(|| link.target.clone())
+                            });
+                            if let Some(target) = hit_target {
+                                this.activate_pdf_link(&target, cx);
+                                window.focus(&this.focus, cx);
+                                cx.notify();
+                            }
+                        }),
                     );
                 } else {
                     let b_down = bounds.clone();
@@ -971,14 +1131,33 @@ impl Desktop {
                             {
                                 return;
                             }
-                            if this.gesture.press_pos.is_none() {
+                            let Some(press) = this.gesture.press_pos.take() else {
                                 return;
-                            }
-                            this.gesture.press_pos = None;
+                            };
                             this.gesture.start_word = None;
                             this.gesture.last_word = None;
                             this.cancel_lookup();
                             let (u, v) = b_up.get().normalized(e.position);
+                            if e.click_count == 1
+                                && !this.gesture.append
+                                && (e.position - press).magnitude() < 4.
+                            {
+                                let hit_target = this.reader.as_ref().and_then(|r| {
+                                    let p = r.doc.pages.get(no.saturating_sub(1) as usize)?;
+                                    let link = p.hit_link(u, v)?;
+                                    (!link_occluded_by_overlay(r, no, translated, link.bbox))
+                                        .then(|| link.target.clone())
+                                });
+                                if let Some(target) = hit_target {
+                                    if let Some(r) = &mut this.reader {
+                                        r.selection = None;
+                                    }
+                                    this.activate_pdf_link(&target, cx);
+                                    window.focus(&this.focus, cx);
+                                    cx.notify();
+                                    return;
+                                }
+                            }
                             let mut auto_translate = false;
                             if let Some(r) = &mut this.reader
                                 && let Some(p) = r.text_page(no, translated)
@@ -1122,6 +1301,82 @@ impl Desktop {
                                 )),
                         );
                     }
+                    for thread in r.btw_threads.iter().filter(|t| {
+                        t.source == "pdf"
+                            && t.page == Some(no as i64)
+                            && (t.side == "translated") == translated
+                    }) {
+                        let rects = thread.parsed_rects();
+                        if rects.is_empty() {
+                            continue;
+                        }
+                        let tid = thread.id;
+                        let pulsed = self.gesture.pulse_btw == Some(tid);
+                        let mut x0 = f32::INFINITY;
+                        let mut y0 = f32::INFINITY;
+                        let mut x1 = 0.0f32;
+                        let mut y1 = 0.0f32;
+                        for &rc in &rects {
+                            x0 = x0.min(rc.x);
+                            y0 = y0.min(rc.y);
+                            x1 = x1.max(rc.right());
+                            y1 = y1.max(rc.bottom());
+                            let mut hl = region(rc, width, h)
+                                .bg(rgba(if pulsed { 0x0d948844 } else { 0x0d94881c }))
+                                .border_b_2()
+                                .border_color(rgba(0x0d9488bb));
+                            if pulsed {
+                                hl = hl.border_2().border_color(rgb(0x0d9488));
+                            }
+                            sheet = sheet.child(hl);
+                        }
+                        let area = Rect {
+                            x: x0,
+                            y: y0,
+                            w: (x1 - x0).max(0.01),
+                            h: (y1 - y0).max(0.01),
+                        };
+                        if area.right() * width + x < 0.
+                            || area.x * width + x >= vw - viewport::TRACK
+                            || area.bottom() * h + y < 0.
+                            || area.y * h + y >= vh
+                        {
+                            continue;
+                        }
+                        let running = self.assistant.btw_tasks.contains_key(&tid);
+                        let turn_count = thread.turns().len();
+                        let (label, badge_w): (SharedString, f32) = if running {
+                            ("⏳ BTW".into(), 58.)
+                        } else if turn_count > 0 {
+                            (format!("💬 BTW({turn_count})").into(), 72.)
+                        } else {
+                            ("💬 BTW".into(), 58.)
+                        };
+                        let bx = (area.right() * width - badge_w - 2.)
+                            .min(vw - x - viewport::TRACK - badge_w - 5.)
+                            .clamp(
+                                (4. - x).max(4.),
+                                (width - badge_w - 4.).max((4. - x).max(4.)),
+                            );
+                        let by = (area.y * h - 22.).max(4. - y).clamp(4., (h - 24.).max(4.));
+                        let badge_key = (tid as usize) * 2 + usize::from(translated);
+                        sheet = sheet.child(
+                            div()
+                                .id(("btw-anchor", badge_key))
+                                .absolute()
+                                .left(px(bx))
+                                .top(px(by))
+                                .child(theme::btw_badge_box(
+                                    cx,
+                                    dark,
+                                    badge_key,
+                                    running,
+                                    turn_count > 0,
+                                    label,
+                                    Box::new(move |this, _, _, cx| this.open_btw_window(tid, cx)),
+                                )),
+                        );
+                    }
                 }
                 if !translated {
                     if let Some((n, bbox)) = self.gesture.captured
@@ -1183,6 +1438,7 @@ impl Desktop {
         let sel_text = r.selection.as_ref().map(|s| s.content.text.clone());
         let sel_translated = r.selection.as_ref().is_some_and(|s| s.translated);
         let sel_page = r.selection.as_ref().map(|s| s.page).unwrap_or(page);
+        let back_page = r.jump_history.last().map(|(pg, _, _)| *pg + 1);
         let can_mark = r
             .selection
             .as_ref()
@@ -1235,6 +1491,16 @@ impl Desktop {
                     cx.notify();
                 },
             ))
+            .when_some(back_page, |d, prev| {
+                d.child(reader_button(
+                    cx,
+                    dark,
+                    "pg-back",
+                    Btn::Soft,
+                    format!("← P.{prev}"),
+                    |this, _, _, cx| this.jump_back(cx),
+                ))
+            })
             .child(div().w(px(1.)).h(px(16.)).flex_none().bg(rgb(pal.border)))
             .child(reader_button(
                 cx,
@@ -1669,6 +1935,14 @@ impl Desktop {
                                 .child(ubtn_id(
                                     cx,
                                     dark,
+                                    "sel-btw",
+                                    Btn::Soft,
+                                    "💬 BTW",
+                                    |this, _, _, cx| this.start_btw_from_pdf(cx),
+                                ))
+                                .child(ubtn_id(
+                                    cx,
+                                    dark,
                                     "sel-say",
                                     Btn::Outline,
                                     "朗读",
@@ -1761,18 +2035,20 @@ impl Desktop {
                                 )),
                         )
                         .when_some(live.filter(|part| !part.is_empty()), |d, part| {
+                            let fs = self.assistant_font_size;
                             let inner = div()
                                 .id("sel-live")
                                 .max_h(px(116.))
                                 .overflow_y_scroll()
                                 .pr_3()
-                                .text_size(px(12.))
-                                .child(markdown::selectable_message(
+                                .text_size(px(fs))
+                                .child(markdown::selectable_message_sized(
                                     "sel-live-md",
                                     SEL_LIVE_GROUP_ID,
                                     part,
                                     dark,
                                     self.scale_factor,
+                                    fs,
                                     self.ro_selection.clone(),
                                     self.focus.clone(),
                                     None,
@@ -1856,19 +2132,21 @@ impl Desktop {
                         },
                     ));
                 }
+                let fs = self.assistant_font_size;
                 let trans_inner = div()
                     .id("sel-trans-body")
                     .max_h(px(134.))
                     .overflow_y_scroll()
                     .p_2()
                     .pr_3()
-                    .text_size(px(12.))
-                    .child(markdown::selectable_message(
+                    .text_size(px(fs))
+                    .child(markdown::selectable_message_sized(
                         "sel-trans-md",
                         SEL_TRANS_GROUP_ID,
                         &zh,
                         dark,
                         self.scale_factor,
+                        fs,
                         self.ro_selection.clone(),
                         self.focus.clone(),
                         None,
@@ -2087,13 +2365,14 @@ impl Desktop {
                         }
                     });
                 }));
+            let fs = self.assistant_font_size;
             if let Some((_, _, _, partial)) = self
                 .assistant
                 .lookup_stream
                 .as_ref()
                 .filter(|v| v.0 == paper_id && v.2 == merged_preview)
             {
-                let live_body = markdown::selectable_message(
+                let live_body = markdown::selectable_message_sized(
                     "append-live-md",
                     APPEND_LIVE_GROUP_ID,
                     if partial.is_empty() {
@@ -2103,6 +2382,7 @@ impl Desktop {
                     },
                     dark,
                     self.scale_factor,
+                    fs,
                     self.ro_selection.clone(),
                     self.focus.clone(),
                     append_select_start,
@@ -2111,19 +2391,20 @@ impl Desktop {
                 dock = dock.child(
                     div()
                         .p_2()
-                        .text_size(px(12.))
+                        .text_size(px(fs))
                         .rounded_lg()
                         .bg(rgb(pal.accent_soft))
                         .child(live_body),
                 );
             } else if let Some(zh) = append_hit {
                 let zh_copy = zh.clone();
-                let result_body = markdown::selectable_message(
+                let result_body = markdown::selectable_message_sized(
                     "append-result-md",
                     APPEND_RESULT_GROUP_ID,
                     &zh,
                     dark,
                     self.scale_factor,
+                    fs,
                     self.ro_selection.clone(),
                     self.focus.clone(),
                     append_select_start,
@@ -2139,7 +2420,7 @@ impl Desktop {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().text_size(px(12.)).child(result_body))
+                        .child(div().text_size(px(fs)).child(result_body))
                         .child(div().flex().justify_end().child(ubtn_id(
                             cx,
                             dark,

@@ -1,12 +1,12 @@
 //! Compact u16-quantized binary serializer for `paper_pages.page_layout_zstd`.
 //! Reopening a paper reads directly from SQLite in ~2 ms without invoking `lopdf`.
-use super::{Block, Page, Paper, Rect, TocItem, Word};
+use super::{Block, LinkTarget, Page, Paper, PdfLink, Rect, TocItem, Word};
 use crate::db::Database;
 use crate::util::{zstd_compress, zstd_decompress};
 
-// Older snapshots contain only merged paragraphs or stale figure crops. Reparse the
-// immutable original once so opening from cache produces the latest layout and figures.
-const MAGIC: [u8; 4] = *b"PLL6";
+// Older snapshots omit page hyperlinks or use older figure crops. Reparse the
+// immutable original once so opening from cache produces the latest layout, figures, and links.
+const MAGIC: [u8; 4] = *b"PLL7";
 
 #[inline]
 fn q16(v: f32) -> u16 {
@@ -124,6 +124,27 @@ fn encode_page(page: &Page, toc: Option<&[TocItem]>) -> Result<Vec<u8>, String> 
         put_str(&mut buf, &w.text);
     }
 
+    // Hyperlinks
+    put_u32(&mut buf, page.links.len() as u32);
+    for link in &page.links {
+        put_rect(&mut buf, link.bbox);
+        match &link.target {
+            LinkTarget::Uri(url) => {
+                buf.push(0);
+                put_str(&mut buf, url);
+            }
+            LinkTarget::Page { page, y: None } => {
+                buf.push(1);
+                put_u32(&mut buf, *page);
+            }
+            LinkTarget::Page { page, y: Some(ny) } => {
+                buf.push(2);
+                put_u32(&mut buf, *page);
+                put_u16(&mut buf, q16(*ny));
+            }
+        }
+    }
+
     zstd_compress(&buf)
 }
 
@@ -192,6 +213,26 @@ fn decode_page(blob: &[u8]) -> Option<(Page, Vec<TocItem>)> {
         words.push(Word { suffix, bbox, text });
     }
 
+    let link_len = cur.u32()? as usize;
+    let mut links = Vec::with_capacity(link_len.min(cur.0.len() / 10));
+    for _ in 0..link_len {
+        let bbox = cur.rect()?;
+        let kind = cur.u8()?;
+        let target = match kind {
+            0 => LinkTarget::Uri(cur.str()?),
+            1 => LinkTarget::Page {
+                page: cur.u32()?,
+                y: None,
+            },
+            2 => LinkTarget::Page {
+                page: cur.u32()?,
+                y: Some(dq16(cur.u16()?)),
+            },
+            _ => return None,
+        };
+        links.push(PdfLink { bbox, target });
+    }
+
     let mut page = Page {
         no,
         width,
@@ -200,6 +241,7 @@ fn decode_page(blob: &[u8]) -> Option<(Page, Vec<TocItem>)> {
         runs,
         obstacles,
         words,
+        links,
         ..Default::default()
     };
     page.sort_words();

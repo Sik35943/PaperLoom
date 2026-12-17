@@ -268,6 +268,51 @@ pub(super) fn fig_badge_box(
     dclick_box(stop_down(hover_bg_fg(el, hbg, hfg)), cx, click).child(label)
 }
 
+/// Compact floating pill badge anchored on PDF passages that have a BTW side conversation.
+#[inline(never)]
+pub(super) fn btw_badge_box(
+    cx: &mut Context<Desktop>,
+    dark: bool,
+    id_key: usize,
+    running: bool,
+    has_turns: bool,
+    label: SharedString,
+    click: Box<dyn Fn(&mut Desktop, &ClickEvent, &mut Window, &mut Context<Desktop>) + 'static>,
+) -> Stateful<Div> {
+    let (bg, fg, bd, hbg, hfg) = if running {
+        (
+            0xf59e0be8u32,
+            0xffffffu32,
+            0xd97706u32,
+            0xd97706u32,
+            0xffffffu32,
+        )
+    } else if has_turns {
+        (0x0d9488e6, 0xffffff, 0x0f766e, 0x0f766e, 0xffffff)
+    } else if dark {
+        (0x0f172ad8, 0x5eead4, 0x0f766e, 0x0d9488, 0xffffff)
+    } else {
+        (0xffffffe0, 0x0f766e, 0x5eead4, 0x0d9488, 0xffffff)
+    };
+    let el = div()
+        .id(("btw-badge", id_key))
+        .h(px(20.))
+        .px_2()
+        .rounded_full()
+        .bg(rgba(bg))
+        .border_1()
+        .border_color(rgb(bd))
+        .text_color(rgb(fg))
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .flex()
+        .items_center()
+        .justify_center()
+        .shadow_xs()
+        .cursor_pointer();
+    dclick_box(stop_down(hover_bg_fg(el, hbg, hfg)), cx, click).child(label)
+}
+
 /// Compact tab item inside a segmented pill bar (3-tab sidebar / 4-tab right panel / view modes).
 #[inline(never)]
 pub(super) fn seg_tab_box(

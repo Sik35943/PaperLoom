@@ -1,7 +1,7 @@
 //! Compact PDF font encoding (ToUnicode CMap + WinAnsi/MacRoman/Standard/Differences),
 //! PDF text string decoding, and /Outlines TOC extraction — replaces lopdf's 435 KB
 //! `Glyph::from_name` and 200 KB `encoding_rs` dependency so LTO dead-strips both.
-use super::TocItem;
+use super::{LinkTarget, PdfLink, Rect, TocItem};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use std::collections::HashMap;
 
@@ -470,7 +470,9 @@ fn lookup_name_tree<'a>(
     }
     if let Ok(arr) = node.get_deref(b"Names", doc).and_then(Object::as_array) {
         for pair in arr.as_chunks::<2>().0 {
-            if pair[0].as_str().ok() == Some(key) {
+            let matches = pair[0].as_str().ok() == Some(key)
+                || pair[0].as_name().ok() == Some(key);
+            if matches {
                 return doc.dereference(&pair[1]).ok().map(|(_, o)| o);
             }
         }
@@ -495,6 +497,328 @@ fn lookup_name_tree<'a>(
         }
     }
     None
+}
+
+pub(super) struct LinkContext {
+    page_info: HashMap<ObjectId, (u32, [f32; 4])>,
+    page_bounds: Vec<(u32, [f32; 4])>,
+    base_uri: Option<String>,
+    total_pages: u32,
+}
+
+impl LinkContext {
+    pub(super) fn new(doc: &Document, pages: &[(u32, ObjectId)]) -> Self {
+        let mut page_info = HashMap::with_capacity(pages.len());
+        let mut page_bounds = Vec::with_capacity(pages.len());
+        for &(no, id) in pages {
+            let b = super::parser::bounds(doc, id);
+            page_info.insert(id, (no, b));
+            page_bounds.push((no, b));
+        }
+        let base_uri = doc
+            .catalog()
+            .ok()
+            .and_then(|cat| cat.get_deref(b"URI", doc).ok())
+            .and_then(|o| o.as_dict().ok())
+            .and_then(|d| d.get_deref(b"Base", doc).ok())
+            .and_then(decode_uri_string);
+        Self {
+            page_info,
+            page_bounds,
+            base_uri,
+            total_pages: pages.len() as u32,
+        }
+    }
+
+    fn bounds_for_page(&self, page_no: u32) -> Option<[f32; 4]> {
+        self.page_bounds
+            .iter()
+            .find(|(no, _)| *no == page_no)
+            .map(|(_, b)| *b)
+    }
+}
+
+fn decode_uri_string(obj: &Object) -> Option<String> {
+    let bytes = obj.as_str().ok()?;
+    let raw = if bytes.starts_with(&[0xFE, 0xFF]) || bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        decode_text_string(obj)?
+    } else if let Ok(s) = std::str::from_utf8(bytes) {
+        s.to_owned()
+    } else {
+        decode_text_string(obj)?
+    };
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n')
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+pub(super) fn normalize_external_url(raw: &str, base: Option<&str>) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    {
+        return Some(s.to_owned());
+    }
+    if let Some(rest) = s
+        .strip_prefix("doi:")
+        .or_else(|| s.strip_prefix("DOI:"))
+        .or_else(|| s.strip_prefix("Doi:"))
+    {
+        let suffix = rest.trim().trim_start_matches('/');
+        if !suffix.is_empty() {
+            return Some(format!("https://doi.org/{suffix}"));
+        }
+        return None;
+    }
+    if lower.starts_with("www.") {
+        return Some(format!("https://{s}"));
+    }
+    // Resolve relative URIs against catalog /URI /Base when safe.
+    if let Some(base_uri) = base {
+        let has_scheme = s
+            .split_once(':')
+            .is_some_and(|(scheme, _)| !scheme.contains('/') && !scheme.is_empty());
+        if !has_scheme {
+            let joined = if base_uri.ends_with('/') || s.starts_with('/') {
+                format!("{}{}", base_uri.trim_end_matches('/'), if s.starts_with('/') { s.to_owned() } else { format!("/{s}") })
+            } else {
+                format!("{base_uri}/{s}")
+            };
+            let jlow = joined.to_ascii_lowercase();
+            if jlow.starts_with("http://") || jlow.starts_with("https://") {
+                return Some(joined);
+            }
+        }
+    }
+    None
+}
+
+fn pdf_rect_to_norm(x1: f32, y1: f32, x2: f32, y2: f32, page_bounds: [f32; 4]) -> Option<Rect> {
+    let [bx, by, br, bb] = page_bounds;
+    let pw = (br - bx).max(1.);
+    let ph = (bb - by).max(1.);
+    let left = (x1.min(x2) - bx) / pw;
+    let right = (x1.max(x2) - bx) / pw;
+    let top = (bb - y1.max(y2)) / ph;
+    let bottom = (bb - y1.min(y2)) / ph;
+    let rect = Rect {
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
+    }
+    .clip();
+    (rect.w > 0.0005 && rect.h > 0.0005).then_some(rect)
+}
+
+fn resolve_link_dest(
+    doc: &Document,
+    catalog: &Dictionary,
+    ctx: &LinkContext,
+    dest: &Object,
+    depth: usize,
+) -> Option<(u32, Option<f32>)> {
+    if depth > 8 {
+        return None;
+    }
+    match dest {
+        Object::Reference(_) => {
+            let (_, target) = doc.dereference(dest).ok()?;
+            resolve_link_dest(doc, catalog, ctx, target, depth + 1)
+        }
+        Object::Array(arr) => {
+            let (page_no, [_, py, _, pb]) = match arr.first()? {
+                Object::Reference(id) => *ctx.page_info.get(id)?,
+                Object::Integer(i) if *i >= 0 => {
+                    let no = (*i as u32) + 1;
+                    let b = ctx.bounds_for_page(no)?;
+                    (no, b)
+                }
+                _ => return None,
+            };
+            let ph = (pb - py).max(1.);
+            let top_pdf = match arr.get(1).and_then(|o| o.as_name().ok()) {
+                Some(b"XYZ") => arr.get(3).and_then(|o| o.as_float().ok()),
+                Some(b"FitH" | b"FitBH") => arr.get(2).and_then(|o| o.as_float().ok()),
+                Some(b"FitR") => arr.get(5).and_then(|o| o.as_float().ok()),
+                _ => None,
+            };
+            let y = top_pdf.map(|top| ((pb - top) / ph).clamp(0., 1.));
+            Some((page_no, y))
+        }
+        Object::String(name, _) | Object::Name(name) => {
+            if let Ok(dests) = catalog.get_deref(b"Dests", doc).and_then(Object::as_dict) {
+                if let Ok(target) = dests.get_deref(name, doc) {
+                    return match target {
+                        Object::Dictionary(d) => resolve_link_dest(
+                            doc,
+                            catalog,
+                            ctx,
+                            d.get_deref(b"D", doc).ok()?,
+                            depth + 1,
+                        ),
+                        other => resolve_link_dest(doc, catalog, ctx, other, depth + 1),
+                    };
+                }
+            }
+            if let Ok(names) = catalog.get_deref(b"Names", doc).and_then(Object::as_dict) {
+                if let Ok(tree) = names.get_deref(b"Dests", doc).and_then(Object::as_dict) {
+                    if let Some(target) = lookup_name_tree(doc, tree, name, 0) {
+                        return match target {
+                            Object::Dictionary(d) => resolve_link_dest(
+                                doc,
+                                catalog,
+                                ctx,
+                                d.get_deref(b"D", doc).ok()?,
+                                depth + 1,
+                            ),
+                            other => resolve_link_dest(doc, catalog, ctx, other, depth + 1),
+                        };
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Extract clickable `/Subtype /Link` annotations (external URI & internal GoTo)
+/// from a PDF page into normalized page coordinates.
+pub(super) fn extract_page_links(
+    doc: &Document,
+    page_no: u32,
+    page_id: ObjectId,
+    page_bounds: [f32; 4],
+    ctx: &LinkContext,
+) -> Vec<PdfLink> {
+    let Ok(page_dict) = doc.get_dictionary(page_id) else {
+        return Vec::new();
+    };
+    let Ok(annots) = page_dict.get_deref(b"Annots", doc).and_then(Object::as_array) else {
+        return Vec::new();
+    };
+    let catalog = doc.catalog().ok();
+    let mut out = Vec::new();
+
+    for annot_obj in annots {
+        let Ok((_, Object::Dictionary(ad))) = doc.dereference(annot_obj) else {
+            continue;
+        };
+        if ad.get_deref(b"Subtype", doc).and_then(Object::as_name).ok() != Some(b"Link") {
+            continue;
+        }
+        // Skip explicitly hidden annotations (PDF flag bit 2 = Hidden).
+        if let Ok(flags) = ad.get_deref(b"F", doc).and_then(Object::as_i64) {
+            if (flags & 0x02) != 0 {
+                continue;
+            }
+        }
+
+        // Resolve link target from /A (action) or /Dest (direct destination).
+        let target = if let Ok(action) = ad.get_deref(b"A", doc).and_then(Object::as_dict) {
+            match action.get_deref(b"S", doc).and_then(Object::as_name).ok() {
+                Some(b"URI") => action
+                    .get_deref(b"URI", doc)
+                    .ok()
+                    .and_then(decode_uri_string)
+                    .and_then(|u| normalize_external_url(&u, ctx.base_uri.as_deref()))
+                    .map(LinkTarget::Uri),
+                Some(b"GoTo") => catalog.and_then(|cat| {
+                    let d = action.get_deref(b"D", doc).ok()?;
+                    let (page, y) = resolve_link_dest(doc, cat, ctx, d, 0)?;
+                    Some(LinkTarget::Page { page, y })
+                }),
+                Some(b"Named") => match action.get_deref(b"N", doc).and_then(Object::as_name).ok() {
+                    Some(b"NextPage") => Some(LinkTarget::Page {
+                        page: (page_no + 1).min(ctx.total_pages.max(1)),
+                        y: None,
+                    }),
+                    Some(b"PrevPage") => Some(LinkTarget::Page {
+                        page: page_no.saturating_sub(1).max(1),
+                        y: None,
+                    }),
+                    Some(b"FirstPage") => Some(LinkTarget::Page { page: 1, y: None }),
+                    Some(b"LastPage") => Some(LinkTarget::Page {
+                        page: ctx.total_pages.max(1),
+                        y: None,
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else if let Ok(dest) = ad.get_deref(b"Dest", doc) {
+            catalog.and_then(|cat| {
+                let (page, y) = resolve_link_dest(doc, cat, ctx, dest, 0)?;
+                Some(LinkTarget::Page { page, y })
+            })
+        } else {
+            None
+        };
+
+        let Some(target) = target else {
+            continue;
+        };
+
+        let mut rects = Vec::new();
+        if let Ok(qp) = ad.get_deref(b"QuadPoints", doc).and_then(Object::as_array) {
+            if qp.len() >= 8 && qp.len().is_multiple_of(8) {
+                for chunk in qp.chunks_exact(8) {
+                    let nums: Option<[f32; 8]> = (|| {
+                        Some([
+                            chunk[0].as_float().ok()?,
+                            chunk[1].as_float().ok()?,
+                            chunk[2].as_float().ok()?,
+                            chunk[3].as_float().ok()?,
+                            chunk[4].as_float().ok()?,
+                            chunk[5].as_float().ok()?,
+                            chunk[6].as_float().ok()?,
+                            chunk[7].as_float().ok()?,
+                        ])
+                    })();
+                    if let Some(q) = nums {
+                        let min_x = q[0].min(q[2]).min(q[4]).min(q[6]);
+                        let max_x = q[0].max(q[2]).max(q[4]).max(q[6]);
+                        let min_y = q[1].min(q[3]).min(q[5]).min(q[7]);
+                        let max_y = q[1].max(q[3]).max(q[5]).max(q[7]);
+                        if let Some(r) = pdf_rect_to_norm(min_x, min_y, max_x, max_y, page_bounds) {
+                            rects.push(r);
+                        }
+                    }
+                }
+            }
+        }
+        if rects.is_empty() {
+            if let Ok(arr) = ad.get_deref(b"Rect", doc).and_then(Object::as_array) {
+                if arr.len() >= 4 {
+                    if let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
+                        arr[0].as_float(),
+                        arr[1].as_float(),
+                        arr[2].as_float(),
+                        arr[3].as_float(),
+                    ) {
+                        if let Some(r) = pdf_rect_to_norm(x1, y1, x2, y2, page_bounds) {
+                            rects.push(r);
+                        }
+                    }
+                }
+            }
+        }
+        for bbox in rects {
+            out.push(PdfLink {
+                bbox,
+                target: target.clone(),
+            });
+        }
+    }
+
+    out
 }
 
 fn win_ansi_table() -> [Option<char>; 256] {

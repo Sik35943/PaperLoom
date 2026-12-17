@@ -26,6 +26,7 @@ impl SelectedText {
 pub(super) struct Gestures {
     pub hand: bool,
     pub pulse: Option<i64>,
+    pub pulse_btw: Option<i64>,
     pub pulse_timer: Option<Task<()>>,
     pub press_pos: Option<Point<Pixels>>,
     pub start_word: Option<(u32, usize)>,

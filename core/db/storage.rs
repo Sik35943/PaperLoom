@@ -112,6 +112,27 @@ fn ensure_provider_formats(tx: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_btw_threads(tx: &Connection) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS btw_threads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+            source TEXT NOT NULL DEFAULT 'pdf',
+            side TEXT NOT NULL DEFAULT 'original',
+            page INTEGER,
+            rects TEXT NOT NULL DEFAULT '[]',
+            chat_msg_id INTEGER,
+            quote TEXT NOT NULL DEFAULT '',
+            context TEXT NOT NULL DEFAULT '',
+            messages TEXT NOT NULL DEFAULT '[]',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_btw_paper ON btw_threads(paper_id, id);",
+    )
+    .map_err(err)
+}
+
 fn migrate(conn: &mut Connection) -> Result<bool, String> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -122,6 +143,7 @@ fn migrate(conn: &mut Connection) -> Result<bool, String> {
     if version == 2 {
         ensure_provider_formats(&tx)?;
         corpus::ensure_index(&tx).map_err(err)?;
+        ensure_btw_threads(&tx)?;
         tx.commit().map_err(err)?;
         return Ok(false);
     }
@@ -133,6 +155,7 @@ fn migrate(conn: &mut Connection) -> Result<bool, String> {
     tx.execute_batch(include_str!("../migrations/002_compact_v2.sql"))
         .map_err(err)?;
     corpus::ensure_index(&tx).map_err(err)?;
+    ensure_btw_threads(&tx)?;
     let mut had_rows = false;
     {
         let mut papers=tx.prepare("SELECT p.id,coalesce(p.full_text,''),n.content FROM papers p LEFT JOIN notes n ON p.id=n.paper_id").map_err(err)?;

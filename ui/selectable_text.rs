@@ -247,6 +247,10 @@ impl SelectionController {
         st.dragging = false;
     }
 
+    pub fn is_dragging(&self) -> bool {
+        self.0.borrow().dragging
+    }
+
     pub fn is_dragging_group(&self, group_id: u64) -> bool {
         let st = self.0.borrow();
         st.dragging && st.active_group == Some(group_id)
@@ -260,6 +264,76 @@ impl SelectionController {
         let st = self.0.borrow();
         st.active_group == Some(group_id)
             && matches!((st.anchor, st.focus), (Some(a), Some(f)) if a != f)
+    }
+
+    pub fn selection_bounds(&self) -> Option<(u64, Bounds<Pixels>)> {
+        let st = self.0.borrow();
+        let group_id = st.active_group?;
+        let (a, f) = (st.anchor?, st.focus?);
+        if a == f {
+            return None;
+        }
+        let (start, end) = if a <= f { (a, f) } else { (f, a) };
+        let entries = st.segments.get(&group_id)?;
+        let mut union_box: Option<Bounds<Pixels>> = None;
+        for entry in entries {
+            if entry.segment_ix < start.segment || entry.segment_ix > end.segment {
+                continue;
+            }
+            let seg_bounds = match &entry.payload {
+                SegmentPayload::Text {
+                    layout,
+                    text,
+                    bounds,
+                    ..
+                } => {
+                    let len = text.len();
+                    let s = if entry.segment_ix == start.segment {
+                        clamp_char_boundary(text, start.offset.min(len))
+                    } else {
+                        0
+                    };
+                    let e = if entry.segment_ix == end.segment {
+                        clamp_char_boundary(text, end.offset.min(len))
+                    } else {
+                        len
+                    };
+                    if s >= e {
+                        continue;
+                    }
+                    let e_char = clamp_char_boundary(text, e.saturating_sub(1)).max(s);
+                    let line_h = layout.line_height();
+                    if f32::from(bounds.size.width) > 0.
+                        && f32::from(bounds.size.height) > 0.
+                        && layout.len() > 0
+                        && let (Some(p0), Some(p1)) = (
+                            layout.position_for_index(s),
+                            layout.position_for_index(e).or_else(|| layout.position_for_index(e_char)),
+                        )
+                    {
+                        let min_x = f32::from(p0.x).min(f32::from(p1.x)).max(f32::from(bounds.left()));
+                        let max_x = f32::from(p0.x)
+                            .max(f32::from(p1.x) + 8.)
+                            .min(f32::from(bounds.right()))
+                            .max(min_x + 8.);
+                        let min_y = f32::from(p0.y).min(f32::from(p1.y));
+                        let max_y = f32::from(p0.y).max(f32::from(p1.y)) + f32::from(line_h).max(16.);
+                        Bounds {
+                            origin: point(px(min_x), px(min_y)),
+                            size: size(px(max_x - min_x), px((max_y - min_y).max(16.))),
+                        }
+                    } else {
+                        *bounds
+                    }
+                }
+                SegmentPayload::Formula { bounds, .. } => *bounds,
+            };
+            union_box = Some(match union_box {
+                Some(prev) => prev.union(&seg_bounds),
+                None => seg_bounds,
+            });
+        }
+        union_box.map(|b| (group_id, b))
     }
 
     fn begin_group_frame(&self, group_id: u64) {

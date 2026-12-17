@@ -199,6 +199,56 @@ pub struct ChatMessage {
     pub created_at: String,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BtwTurn {
+    pub role: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stopped: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtwThread {
+    pub id: i64,
+    pub paper_id: i64,
+    pub source: String,
+    pub side: String,
+    pub page: Option<i64>,
+    pub rects: String,
+    pub chat_msg_id: Option<i64>,
+    pub quote: String,
+    pub context: String,
+    pub messages: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl BtwThread {
+    pub fn turns(&self) -> Vec<BtwTurn> {
+        serde_json::from_str(&self.messages).unwrap_or_default()
+    }
+
+    pub fn parsed_rects(&self) -> Vec<crate::pdf::Rect> {
+        serde_json::from_str(&self.rects).unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateBtwThreadInput {
+    pub paper_id: i64,
+    pub source: String,
+    pub side: String,
+    pub page: Option<i64>,
+    pub rects: String,
+    pub chat_msg_id: Option<i64>,
+    pub quote: String,
+    pub context: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlossaryEntry {
     pub id: i64,
@@ -1174,6 +1224,96 @@ impl Database {
         Ok(())
     }
 
+    // ---------- BTW Side Conversation Threads ----------
+
+    fn read_btw_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BtwThread> {
+        Ok(BtwThread {
+            id: r.get(0)?,
+            paper_id: r.get(1)?,
+            source: r.get(2)?,
+            side: r.get(3)?,
+            page: r.get(4)?,
+            rects: r.get(5)?,
+            chat_msg_id: r.get(6)?,
+            quote: r.get(7)?,
+            context: r.get(8)?,
+            messages: r.get(9)?,
+            created_at: r.get(10)?,
+            updated_at: r.get(11)?,
+        })
+    }
+
+    pub fn list_btw_threads(&self, paper_id: i64) -> Result<Vec<BtwThread>, String> {
+        let conn = self.reader()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, paper_id, source, side, page, rects, chat_msg_id, quote, context, messages, created_at, updated_at
+                 FROM btw_threads WHERE paper_id = ?1 ORDER BY id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![paper_id], Self::read_btw_row)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_btw_thread(&self, id: i64) -> Result<Option<BtwThread>, String> {
+        let conn = self.reader()?;
+        conn.query_row(
+            "SELECT id, paper_id, source, side, page, rects, chat_msg_id, quote, context, messages, created_at, updated_at
+             FROM btw_threads WHERE id = ?1",
+            params![id],
+            Self::read_btw_row,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn create_btw_thread(&self, input: CreateBtwThreadInput) -> Result<BtwThread, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO btw_threads (paper_id, source, side, page, rects, chat_msg_id, quote, context, messages)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '[]')",
+            params![
+                input.paper_id,
+                input.source,
+                input.side,
+                input.page,
+                input.rects,
+                input.chat_msg_id,
+                input.quote,
+                input.context,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = conn.last_insert_rowid();
+        conn.query_row(
+            "SELECT id, paper_id, source, side, page, rects, chat_msg_id, quote, context, messages, created_at, updated_at
+             FROM btw_threads WHERE id = ?1",
+            params![id],
+            Self::read_btw_row,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn update_btw_messages(&self, id: i64, messages: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE btw_threads SET messages = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
+            params![messages, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_btw_thread(&self, id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM btw_threads WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     // ---------- Glossary ----------
 
     // A translation already in progress keeps its own immutable glossary and
@@ -1477,6 +1617,138 @@ mod tests {
             .iter()
             .any(|t| t.id == tpl_id));
         assert_eq!(db.list_glossary().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn btw_threads_crud_and_cascade_on_paper_delete() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("library.db")).unwrap();
+        let (paper, _) = db
+            .create_or_get_paper_by_hash("btw_hash_1", "BTW Paper", None)
+            .unwrap();
+        let chat_msg = db.add_chat_message(paper.id, "assistant", "Some AI reply").unwrap();
+
+        let pdf_thread = db
+            .create_btw_thread(CreateBtwThreadInput {
+                paper_id: paper.id,
+                source: "pdf".into(),
+                side: "original".into(),
+                page: Some(2),
+                rects: r#"[{"x":0.1,"y":0.2,"w":0.4,"h":0.03}]"#.into(),
+                chat_msg_id: None,
+                quote: "Attention is all you need".into(),
+                context: "Page 2 full context".into(),
+            })
+            .unwrap();
+        assert_eq!(pdf_thread.source, "pdf");
+        assert_eq!(pdf_thread.page, Some(2));
+        assert_eq!(pdf_thread.parsed_rects().len(), 1);
+        assert!(pdf_thread.turns().is_empty());
+
+        let chat_thread = db
+            .create_btw_thread(CreateBtwThreadInput {
+                paper_id: paper.id,
+                source: "chat".into(),
+                side: "chat".into(),
+                page: None,
+                rects: "[]".into(),
+                chat_msg_id: Some(chat_msg.id),
+                quote: "Some AI".into(),
+                context: "Some AI reply".into(),
+            })
+            .unwrap();
+        assert_eq!(chat_thread.chat_msg_id, Some(chat_msg.id));
+
+        let turns = vec![
+            BtwTurn {
+                role: "user".into(),
+                content: "Explain this?".into(),
+                stopped: false,
+            },
+            BtwTurn {
+                role: "assistant".into(),
+                content: "Here is why $E=mc^2$.".into(),
+                stopped: false,
+            },
+        ];
+        db.update_btw_messages(pdf_thread.id, &serde_json::to_string(&turns).unwrap())
+            .unwrap();
+
+        let fetched = db.get_btw_thread(pdf_thread.id).unwrap().unwrap();
+        assert_eq!(fetched.turns().len(), 2);
+        assert_eq!(fetched.turns()[1].content, "Here is why $E=mc^2$.");
+        assert_eq!(db.list_btw_threads(paper.id).unwrap().len(), 2);
+
+        db.delete_btw_thread(chat_thread.id).unwrap();
+        assert_eq!(db.list_btw_threads(paper.id).unwrap().len(), 1);
+        assert!(db.get_btw_thread(chat_thread.id).unwrap().is_none());
+
+        // Deleting paper cascades to remaining BTW threads.
+        db.delete_paper(paper.id).unwrap();
+        assert!(db.get_btw_thread(pdf_thread.id).unwrap().is_none());
+        assert!(db.list_btw_threads(paper.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn qa_retrieval_handles_chinese_sentences_numerals_full_text_and_long_docs() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("library.db")).unwrap();
+        let (paper, _) = db
+            .create_or_get_paper_by_hash("handout_hash", "反演讲义", None)
+            .unwrap();
+        let mut pages = Vec::new();
+        for p in 1..=12i64 {
+            let text = match p {
+                1 => "三维磁反演结果的不确定性导论与课程安排。".to_owned(),
+                2 => "本讲义精读部分从第8页开始，包含两篇核心论文。".to_owned(),
+                8 => "论文二 | 选读\nConfidence Intervals for Functionals in Constrained Inverse Problems via Data-Adaptive Sampling-Based Calibration\n通过数据自适应抽样校准构造置信区间。".to_owned(),
+                10 => "论文二实验结论：约束逆问题下置信区间覆盖率达到 95%。".to_owned(),
+                _ => format!("第 {p} 页常规推导与背景说明，介绍线性代数基础与矩阵分解。"),
+            };
+            pages.push(PaperPageInput { page_no: p, text });
+        }
+        let full_text = pages
+            .iter()
+            .map(|p| format!("[Page {}]\n{}", p.page_no, p.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        db.update_paper_ingest_result(IngestPaperDbInput {
+            id: paper.id,
+            title: Some("反演讲义".into()),
+            authors: None,
+            journal: None,
+            year: None,
+            doi: None,
+            arxiv_id: None,
+            abstract_text: None,
+            page_count: 12,
+            full_text,
+            figures_json: "[]".into(),
+            pages,
+        })
+        .unwrap();
+
+        // Natural-language Chinese question "讲讲论文2" must hit Page 8 ("论文二") and Page 10,
+        // instead of failing exact-phrase matching and falling back to pages 1-6.
+        let hits = db.search_paper_pages(paper.id, "讲讲论文2", 6).unwrap();
+        assert!(
+            hits.iter().any(|p| p.page_no == 8),
+            "expected Page 8 ('论文二') in hits, got: {:?}",
+            hits.iter().map(|p| p.page_no).collect::<Vec<_>>()
+        );
+
+        // Explicit page reference "第10页讲了什么" must include Page 10 even with limit=2.
+        let explicit = db.search_paper_pages(paper.id, "第10页讲了什么", 2).unwrap();
+        assert!(explicit.iter().any(|p| p.page_no == 10));
+
+        // Full paper context provides ALL pages without any page or character truncation.
+        let ctx_full = db.build_full_paper_context(paper.id, Some(8)).unwrap();
+        assert!(ctx_full.contains("全文共 12 页"));
+        assert!(ctx_full.contains("当前正在阅读第 8 页"));
+        for p in 1..=12 {
+            assert!(ctx_full.contains(&format!("[Page {p}]")), "missing Page {p}");
+        }
+        assert!(ctx_full.contains("Confidence Intervals for Functionals"));
     }
 }
 #[cfg(test)]
