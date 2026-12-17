@@ -1,6 +1,0 @@
-fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    if std::env::var("CARGO_CFG_WINDOWS").is_ok() {
-        println!("cargo:rustc-link-lib=winsqlite3");
-    }
-}

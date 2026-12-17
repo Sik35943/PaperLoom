@@ -4658,14 +4658,13 @@ dependencies = [
 
 [[package]]
 name = "paperloom-core"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "async-channel",
  "flate2",
  "futures-lite",
  "futures-util",
  "image",
- "libsqlite3-sys",
  "lopdf",
  "md-5",
  "memmap2",
@@ -4692,7 +4691,7 @@ dependencies = [
 
 [[package]]
 name = "paperloom-native"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "async-channel",
  "fontdb 0.24.0",
