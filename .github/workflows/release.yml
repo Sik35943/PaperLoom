@@ -57,6 +57,7 @@ jobs:
           path: |
             target/release/*.exe
             target/release/*.dmg
+          retention-days: 1
   publish:
     needs: desktop
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
